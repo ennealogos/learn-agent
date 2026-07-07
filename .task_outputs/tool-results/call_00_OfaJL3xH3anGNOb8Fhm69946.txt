@@ -1,0 +1,1399 @@
+1	import json
+     2	import os, re, random
+     3	from openai import OpenAI
+     4	import subprocess
+     5	from dotenv import load_dotenv
+     6	from pathlib import Path
+     7	import yaml
+     8	import time
+     9	
+    10	try:
+    11		import readline
+    12		# macOS 的 libedit 在处理中文输入时有退格问题，这四行修复它
+    13		readline.parse_and_bind("set bind-tty-special-chars off")
+    14		readline.parse_and_bind("set input-meta on")
+    15		readline.parse_and_bind("set output-meta on")
+    16		readline.parse_and_bind("set convert-meta off")
+    17	except ImportError:
+    18		pass
+    19	
+    20	# 这行代码会自动寻找目录下的 .env 文件，并把里面的变量加载到系统的环境变量中
+    21	load_dotenv()
+    22	WORKDIR = Path.cwd() # 获取当前工作目录
+    23	SKILLS_DIR = WORKDIR / "skills" # skills目录
+    24	PRIMARY_MODEL = "deepseek-v4-pro"
+    25	FALLBACK_MODEL = "deepseek-v4-flash"
+    26	my_api_key = os.getenv("DEEPSEEK_API_KEY")
+    27	# 工具调用结果持久化
+    28	TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
+    29	TRANSCRIPT_DIR = WORKDIR / ".transcripts"
+    30	# 记忆存储
+    31	MEMORY_DIR = WORKDIR / ".memory"; MEMORY_DIR.mkdir(exist_ok=True)
+    32	MEMORY_INDEX = MEMORY_DIR /"MEMORY.md"
+    33	
+    34	# 所有任务当前的状态
+    35	CURRENT_TODOS: list[dict] = []
+    36	# skill注册表
+    37	SKILL_REGISTRY: dict[str, dict] = {}
+    38	
+    39	ESCALATED_MAX_TOKENS = 64000 # 升级的上下文长度
+    40	DEFAULT_MAX_TOKENS = 8000 # 默认的上下文长度
+    41	MAX_RECOVERY_RETRIES = 3 # 输出被截断后的最大重试次数
+    42	MAX_RETRIES = 10 # 网络波动的最大重试次数、
+    43	BASE_DELAY_MS = 500 # 基础延时间隔
+    44	MAX_CONSECUTIVE_529 = 3 # 最大529错误连续发生错误次数
+    45	CONTINUATION_PROMPT = ( # 输出被截断后添加的提示词
+    46	    "Output token limit hit. Resume directly — "
+    47	    "no apology, no recap. Pick up mid-thought."
+    48	)
+    49	
+    50	if not my_api_key:
+    51		raise ValueError("找不到 API key！请检查 .env 配置文件")
+    52	
+    53	client = OpenAI(
+    54		api_key=my_api_key,
+    55		base_url="https://api.deepseek.com"
+    56	)
+    57	
+    58	# --------- 错误恢复相关 ---------------
+    59	
+    60	class RecoveryState:
+    61		"""在循环中跟踪错误恢复尝试"""
+    62		def __init__(self):
+    63			self.has_escalated = False
+    64			self.truncated_recovery_count = 0 # 截断恢复次数
+    65			self.consecutive_529 = 0
+    66			self.has_attempted_reactive_compact = False
+    67			self.current_model = PRIMARY_MODEL
+    68	
+    69	def retry_delay(attempt, retry_after = None):
+    70			"""采用带随机抖动的指数退避策略；若提供了 Retry-After，则优先遵循该值。"""
+    71			if retry_after:
+    72				return retry_after
+    73			base = min(BASE_DELAY_MS * (2 ** attempt), 32000) / 1000
+    74			jitter = random.uniform(0, base * 0.25)
+    75			return base + jitter
+    76		
+    77	def with_retry(fn , state: RecoveryState):
+    78		"""对瞬时错误（429/529）采用指数退避重试；非瞬时错误则重新抛出，由外层处理程序处理。"""
+    79		for attempt in range(MAX_RETRIES):
+    80			try:
+    81				reslut = fn()
+    82				state.consecutive_529 = 0
+    83				return reslut
+    84			except Exception as e:
+    85				name = type(e).__name__
+    86				msg = str(e).lower()
+    87	
+    88				# 429 请求过多错误：指数退避
+    89				if "ratelimit" in name.lower() or "429" in msg:
+    90					delay = retry_delay(attempt)
+    91					print(f"\033[33m[429 rate limit] retry {attempt+1}/{MAX_RETRIES}"
+    92			  			  f" wait {delay:.1f}s\033[0m")
+    93					time.sleep(delay)
+    94					continue
+    95	
+    96				# 529 服务过载: 指数退避 + 备用模型
+    97				if "overloaded" in name.lower() or "529" in msg or "overloaded" in msg:
+    98					state.consecutive_529 += 1
+    99					if state.consecutive_529 >= MAX_CONSECUTIVE_529: # 超过了最大重试次数
+   100						# 启用备用模型
+   101						if FALLBACK_MODEL:
+   102							state.current_model = FALLBACK_MODEL
+   103							state.consecutive_529 = 0
+   104							print(f"  \033[31m[529 x{MAX_CONSECUTIVE_529}]"
+   105								  f" switching to {FALLBACK_MODEL}\033[0m")
+   106						else:
+   107							# 无备用模型
+   108							state.consecutive_529 = 0
+   109							print(f"  \033[31m[529 x{MAX_CONSECUTIVE_529}]"
+   110	                              f" no FALLBACK_MODEL_ID configured, continuing retry\033[0m")
+   111					delay = retry_delay(attempt)
+   112					print(f"  \033[33m[529 overloaded] retry {attempt+1}/{MAX_RETRIES},"
+   113						  f" wait {delay:.1f}s\033[0m")
+   114					time.sleep(delay)
+   115					continue
+   116		raise RuntimeError(f"Max retries ({MAX_RETRIES}) exceeded.")
+   117	
+   118	def is_prompt_too_long_error(e: Exception) -> bool:
+   119		"""检查API错误是否为提示词超限"""
+   120		msg = str(e).lower()
+   121		return (("prompt" in msg and "long" in msg)
+   122				or "prompt_is_too_long" in msg
+   123				or "context_length_exceeded" in msg
+   124				or "max_context_window" in msg)
+   125	
+   126	# --------- 提示词组装相关 ---------------
+   127	
+   128	PROMPT_SECTIONS = {
+   129		"identity": "You are a coding agent, Act, don't explain.",
+   130		"tools": "Available tools: bash, read_file, write_file.",
+   131		"workspace": f"Working directory: {WORKDIR}",
+   132		"memory": "Relevant memories are injected below when available.",
+   133	}
+   134	
+   135	# 动态组装系统提示词
+   136	def assemble_system_prompt(context: dict) -> str:
+   137	    """基于当前上下文状态，动态组装提示词"""
+   138	    sections = []
+   139	    
+   140	    # 必须读取的部分：identity, tools, workspace
+   141	    sections.append(PROMPT_SECTIONS["identity"])
+   142	    sections.append(PROMPT_SECTIONS["tools"])
+   143	    sections.append(PROMPT_SECTIONS["workspace"])
+   144	    
+   145	    # 选择性读取的部分 当前有记忆文件才添加
+   146	    memories = context.get("memories", "")
+   147	    if memories:
+   148	        sections.append(f"Relevant memories:\n{memories}")      
+   149	    
+   150	    return "\n\n".join(sections)
+   151		
+   152	_last_context_key = None # 通过json.dumps 排序并转化为字符串的上下文状态
+   153	_last_prompt = None # 上一轮使用过的系统提示词
+   154	
+   155	def get_system_prompt(context: dict) -> str:
+   156		"""
+   157		缓存包装器：只有在上下文状态发生变化时才重新组装
+   158		"""
+   159		global _last_context_key, _last_prompt
+   160		# 使用当前上下文状态生成key
+   161		key = json.dumps(context, sort_keys=True, ensure_ascii=False, default=str)
+   162		# 确定当前上下文状态跟之前有没有发生变化
+   163		if key == _last_context_key and _last_prompt:
+   164			print(" \033[90m[cache hit] system prompt unchanged!\033[0m")
+   165			return _last_prompt
+   166		# 上下文状态发生了变化(新增了memories)
+   167		_last_context_key = key
+   168		_last_prompt = assemble_system_prompt(context)
+   169		loaded = ["identity", "tools", "workspace"]
+   170		if context.get("memories"):
+   171			loaded.append("memories")
+   172		print(f"  \033[32m[assembled] sections: {','.join(loaded)}\033[0m")
+   173		return _last_prompt
+   174		
+   175	
+   176	def update_context(context: dict, messages: list) -> dict:
+   177		"""更新当前系统的状态：有哪些工具，是否有记忆文件"""
+   178		# 有memory文件才添加到context
+   179		memories = ""
+   180		if MEMORY_INDEX.exists():
+   181			content = MEMORY_INDEX.read_text().strip()
+   182			if content:
+   183				memories = content
+   184		return {
+   185			"enabled_tools": list(TOOLHANDLERS.keys()),
+   186	        "workspace": str(WORKDIR),
+   187			"memories": memories
+   188	    }
+   189	
+   190	
+   191	# ======================================================
+   192	#   工具调用函数
+   193	
+   194	# 提取文件的元数据
+   195	def _parse_frontmatter(text: str) -> tuple[dict, str]: # (YAML元数据，正文)
+   196		if not text.startswith("---"):
+   197			return {}, text
+   198		parts = text.split("---", 2) # 根据"---" 切分两次
+   199		if len(parts) < 3:
+   200			return {}, text
+   201		try:
+   202			meta = yaml.safe_load(parts[1]) or {}
+   203		except yaml.YAMLError:
+   204			meta = {}
+   205		return meta, parts[2].strip()
+   206	
+   207	def write_memory_file(name: str, mem_type: str, description: str, body: str):
+   208		"""写入带 YAML 元数据的记忆文件"""
+   209		# 合成正确的文件名
+   210		slug = name.lower().replace(" ", "-").replace("/", "-")
+   211		filename = f"{slug}.md"
+   212		filepath = MEMORY_DIR / filename
+   213		filepath.write_text(
+   214			f"---\nname: {name}\ndescription: {description}\ntype: {mem_type}\n---\n\n{body}\n"
+   215		)
+   216		_rebuild_index()
+   217		return filepath
+   218	
+   219	def _rebuild_index():
+   220		"""写入新记忆后，自动利用所有记忆文件重建 MEMORY.md 中的文件索引"""
+   221		lines = []
+   222		for f in sorted(MEMORY_DIR.glob("*.md")):
+   223			if f.name == "MEMORY.md":
+   224				continue # MEMORY.md 不需要加入索引
+   225			raw = f.read_text()
+   226			meta, body = _parse_frontmatter(raw)
+   227			name = meta.get("name", f.stem) # f.stem: 获取不包含后缀的纯文件名
+   228			description = meta.get("description", body.split("\n")[0][:80]) # 获取描述，如果没有则从正文第一行截取八十字作为描述
+   229			# 每行格式为：- [文件名](带后缀的文件名) - 文件描述
+   230			lines.append(f"- [{name}]({f.name}) - {description}")
+   231		MEMORY_INDEX.write_text("\n".join(lines) + "\n" if lines else "")
+   232	
+   233	def read_memory_index() -> str:
+   234		"""在每轮对话前，读取 MEMORY.md 注入系统提示词"""
+   235		if not MEMORY_INDEX.exists():
+   236			return ""
+   237		text = MEMORY_INDEX.read_text().strip()
+   238		return text if text else ""
+   239	
+   240	def read_memory_file(filename: str) -> str:
+   241		"""根据给定文件名，读取对应的记忆文件的完整内容"""
+   242		path = MEMORY_DIR / filename
+   243		if not path.exists():
+   244			return "Memory file do not exists."
+   245		return path.read_text()
+   246	
+   247	def list_memory_files() -> list[dict]:
+   248		"""列出所有记忆文件的元数据"""
+   249		result = []
+   250		for f in sorted(MEMORY_DIR.glob("*.md")):
+   251			if f.name == "MEMORY.md":
+   252				continue
+   253			raw = f.read_text()
+   254			meta, body = _parse_frontmatter(raw)
+   255			result.append({
+   256				"filename": f.name,
+   257				"name": meta.get("name", ""),
+   258				"description": meta.get("description", ""),
+   259				"type": meta.get("type", "user"),
+   260				"body": body
+   261			})
+   262		return result
+   263	
+   264	def select_relevant_memories(messages: list, max_items: int = 5) -> list[str]:
+   265		"""通过将最近的对话与记忆的名称和描述进行匹配，以选择相关的记忆文件。
+   266		该操作进行一次见的LLM调用，如果无法调用LLM，则给予记忆的名称和描述进行关键词匹配"""
+   267		files = list_memory_files()
+   268		if not files:
+   269			return []
+   270		recent_texts = []
+   271		# 收集最近对话的高意图文本
+   272		for msg in reversed(messages):
+   273			role = msg.get("role", "")
+   274			if role in ["user", "assistant"]:
+   275				content = msg.get("content", "")
+   276				if isinstance(content, str):
+   277					clean_text = content.strip() # 防止空字符串占用位置s
+   278					if clean_text:
+   279						recent_texts.append(clean_text)
+   280						if len(recent_texts) >= 3: # 收集三条就够了
+   281							break
+   282			else:
+   283				continue
+   284		
+   285		# 反转为正确的顺序，并只截取前两千字符，保证核心意图不丢失
+   286		recent = " ".join(reversed(recent_texts))[:2000]
+   287	
+   288		if not recent.strip(): # 列表为空
+   289			return []
+   290		
+   291		# 构建记忆目录
+   292		catalog_lines = [f"{i}: {f['name']} - {f['description']}" for i, f in enumerate(files)]
+   293		catalog = "\n".join(catalog_lines)
+   294	
+   295		# 提示词
+   296		prompt = (
+   297			"Given the recent conversation and the memory catalog below, "
+   298			"select the indices of memories that are clearly relevant. "
+   299			"Return ONLY a JSON array of integers, e.g. [0, 3]. "
+   300			"If none are relevant, return [].\n\n"
+   301			f"Recent conversation:\n{recent}\n\n"
+   302			f"Memory catalog:\n{catalog}"
+   303		)
+   304		try:
+   305			response = client.chat.completions.create(
+   306				model=PRIMARY_MODEL,
+   307				messages=[{"role": "user", "content": prompt}],
+   308				max_tokens=200
+   309			)
+   310			# 提取回答文本, 纯文本回答存在response.choices[0].message.conten中
+   311			text = response.choices[0].message.content or "" 
+   312			# 从回答中提取 JSON 数组
+   313			match = re.search(r"\[.*?\]", text, re.DOTALL)
+   314			if match: 
+   315				indices = json.loads(match.group()) # 转为列表
+   316				selected = []
+   317				for idx in indices:
+   318					if isinstance(idx, int) and 0 <= idx < len(files):
+   319						selected.append(files[idx]["filename"]) # 将选中的文件名加入列表
+   320						if len(selected) >= max_items:
+   321							break
+   322				return selected
+   323		except Exception as e:
+   324			pass
+   325	
+   326		# LLM 调用失败，转为关键字匹配
+   327		keywords = [w.lower() for w in recent.split() if len(w) > 3]
+   328		selected = []
+   329		for f in files:
+   330			text = (f["name"] + " " + f["description"]).lower()
+   331			if any(kw in text for kw in keywords):
+   332				selected.append(f["filename"])
+   333				if len(selected) >= max_items:
+   334					break
+   335		return selected
+   336		
+   337	def load_memories(messages: list) -> str:
+   338		"""加载与最近对话相关的记忆并注入到上下文中"""
+   339		selected_files = select_relevant_memories(messages)
+   340		if not selected_files:
+   341			return ""
+   342		parts = ["<relevant_memories>"]
+   343		for filename in selected_files:
+   344			content = read_memory_file(filename)
+   345			if content:
+   346				parts.append(content)
+   347			parts.append("</relevant_memories>")
+   348		return "\n\n".join(parts)
+   349	
+   350	def extract_memories(messages: list):
+   351		"""从最近的对话中提取记忆，每一轮调用一次"""
+   352		dialogue_parts = []
+   353		# 提取最近的10条消息
+   354		for msg in messages[-10:]:
+   355			role = msg.get("role", "?")
+   356			content = msg.get("content", "")
+   357			if isinstance(content, str) and content.strip():
+   358				dialogue_parts.append(f"{role}: {content}")
+   359		dialogue = "\n".join(dialogue_parts)
+   360	
+   361		if not dialogue.strip(): # 如果提取到的消息为空，直接返回
+   362			return
+   363		# 检查已有的记忆，避免重复
+   364		existing_memories = list_memory_files()
+   365		existing_descrip = "\n".join(f"- {m['name']}: {m['description']}" for m in existing_memories) if existing_memories else "(none)"
+   366	
+   367		prompt = (
+   368			"Extract user preferences, constraints, or project facts from this dialogue.\n"
+   369			"Return a JSON array. Each item: {name, type, description, body}.\n"
+   370			"- name: short kebab-case identifier (e.g. \"user-preference-tabs\")\n"
+   371			"- type: one of \"user\" (user preference), \"feedback\" (guidance), "
+   372			"\"project\" (project fact), \"reference\" (external pointer)\n"
+   373			"- description: one-line summary for index lookup\n"
+   374			"- body: full detail in markdown\n"
+   375			"If nothing new or already covered by existing memories, return [].\n\n"
+   376			f"Existing memories:\n{existing_descrip}\n\n"
+   377			f"Dialogue:\n{dialogue[:4000]}"
+   378		)
+   379	
+   380		# 调用LLM进行记忆总结
+   381		try: 
+   382			response = client.chat.completions.create(
+   383				model=PRIMARY_MODEL,
+   384				messages=[{"role": "user", "content": prompt}],
+   385				max_tokens=800
+   386			)
+   387			# 提取回答文本
+   388			text = response.choices[0].message.content
+   389	
+   390			match = re.search(r"\[.*\]", text, re.DOTALL)
+   391			if not match:
+   392				return
+   393			items = json.loads(match.group())
+   394			if not items:
+   395				return
+   396			count = 0
+   397			for mem in items:
+   398				name = mem.get("name", f"memory_{int(time.time())}")
+   399				mem_type = mem.get("type", "user")
+   400				description = mem.get("description", "")
+   401				body = mem.get("body", "")
+   402				if description and body:
+   403					write_memory_file(name, mem_type, description, body)
+   404					count += 1
+   405			if count:
+   406				print(f"\n\033[33m[Memory: extracted {count} new memories.]\033[0m")
+   407		except Exception:
+   408			pass
+   409	
+   410	# 记忆合并阈值
+   411	CONSOLIDATE_THRESHOLD = 10
+   412	
+   413	def consolidate_memories():
+   414		"""当记忆文件数量超过阈值时，合并重复或过时的记忆文件"""
+   415		old_files = list_memory_files()
+   416		if len(old_files) < CONSOLIDATE_THRESHOLD:
+   417			return
+   418		
+   419		catalog = "\n\n".join(
+   420			f"** {f['filename']}\nname: {f['name']}\ndescription: {f['description']}\ntype: {f['type']}\n{f['body']}"
+   421			for f in old_files
+   422		)
+   423	
+   424		prompt = (
+   425			"Consolidate the following memory files. Rules:\n"
+   426			"1. Merge duplicates into one\n"
+   427			"2. Remove outdated/contradicted memories\n"
+   428			"3. Keep the total under 30 memories\n"
+   429			"4. Preserve important user preferences above all\n"
+   430			"Return a JSON array. Each item: {name, type, description, body}.\n\n"
+   431			f"{catalog[:16000]}"
+   432		)
+   433		try:
+   434			response = client.chat.completions.create(
+   435				model=PRIMARY_MODEL,
+   436				messages={"role": "user", "content": prompt},
+   437				max_tokens=3000
+   438			)
+   439			text = response.choices[0].message.content
+   440			match = re.search(r"\[.*\]", text, re.DOTALL)
+   441			if not match:
+   442				return
+   443			items = json.loads(match.group())
+   444	
+   445			# 删除旧记忆文件
+   446			for f in MEMORY_DIR.glob("*.md"):
+   447				if f.name != "MEMORY.md": # 保留MEMORY.md
+   448					f.unlink() # 删除文件
+   449	
+   450			for mem in items:
+   451				name = mem.get("name", f"memory_{int(time.time())}")
+   452				descrip = mem.get("description", "")
+   453				mem_type = mem.get("type", "")
+   454				body = mem.get("body", "")
+   455				if descrip and body:
+   456					write_memory_file(name, mem_type, descrip, body)
+   457			print(f"\033[33m[Memory: consolidated {len(old_files) - len(items)} memories.]\033[0m")
+   458		except Exception:
+   459			pass
+   460	
+   461	def _scan_skills():
+   462		"""扫描skills，并将其元数据与内容存入内存"""
+   463		if not SKILLS_DIR.exists():
+   464			return
+   465		for d in sorted(SKILLS_DIR.iterdir()):
+   466			if not d.is_dir():
+   467				continue
+   468			manifest = d / "SKILL.md"
+   469			if manifest.exists():
+   470				raw = manifest.read_text()
+   471				meta, body = _parse_frontmatter(raw)
+   472				name = meta.get("name", d.name)
+   473				description = meta.get("description", raw.split("\n")[0].lstrip("#").strip()) # 从meta中提取描述，如果不存在，就从原始数据中尝试提取第一行数据（去掉#和前后空格）
+   474				SKILL_REGISTRY[name] = {"name": name, "description": description, "content": raw}
+   475	
+   476	_scan_skills()
+   477	
+   478	def list_skills() -> str:
+   479		"""列出所有SKILLS"""
+   480		if not SKILL_REGISTRY:
+   481			return "(no skills found)"
+   482		return "\n".join(f"-    **{skill['name']}: {skill['description']}** " for skill in SKILL_REGISTRY.values())
+   483	
+   484	# subagent system prompt
+   485	SUB_SYSTEM = (
+   486		f"You are a coding agent at {WORKDIR}. "
+   487		"Complete the task you were given, then return a concise summary. "
+   488		"Do not delegate further." # 别再分派了
+   489	)
+   490	
+   491	# bash
+   492	def run_bash(command: str) -> str:
+   493		"""Run bash command"""
+   494		dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
+   495	
+   496		if any(d in command for d in dangerous):
+   497			return "ERROR: dangerous command blocked!"
+   498		
+   499		try:
+   500			result = subprocess.run(command, # 要执行的命令
+   501									shell=True, # 传递给shell执行
+   502									cwd=os.getcwd(), # 工作目录固定在当前工作目录执行
+   503									capture_output=True, # 捕获输出，而不是输出到终端
+   504									text=True, # 将输出自动解码为字符串
+   505									timeout=120) # 防止卡死
+   506			out = (result.stdout + result.stderr).strip()
+   507			return out[:50000] if out else "(no output)" # 将输出返回
+   508		except subprocess.TimeoutExpired:
+   509			return "ERROR: timeout!"
+   510		except (FileNotFoundError, OSError) as e:
+   511			return f"ERROR: {e}"
+   512		
+   513	def safe_path(p: str) -> Path:
+   514		# 将工作目录路径与输入路径智能地拼接起来
+   515		path = (WORKDIR / p).resolve() # 将拼接起来的的路径解析为绝对路径
+   516		try:
+   517			path.relative_to(WORKDIR) # 如果计算出来的目标路径不在工作目录下，则直接抛出异常
+   518		except ValueError:
+   519			raise ValueError(f"Path escape workspace: {p}")
+   520		return path
+   521	
+   522	# 读文件
+   523	# path: 读取文件的路径 limit: 读取的行数
+   524	def run_read(path: str, offset: int = 0,limit: int | None = None) -> str: # limit 可以不传值，默认为None，传入则必须为int
+   525		try:
+   526			# 读取安全路径指示的文件，并将其按 \n 切开组成一个列表
+   527			lines = safe_path(path).read_text().splitlines() 
+   528			total_lines = len(lines) # 总行数
+   529	
+   530			# 处理offset
+   531			if offset and offset > 0:
+   532				lines = lines[offset:]
+   533	
+   534			if limit and limit < len(lines):
+   535				# 如果传入的行数合法，则按该行数截断并添加提示信息（剩余行数）
+   536				lines = lines[:limit] 
+   537				# 计算底部还剩下多少行没读完
+   538				remaining = total_lines - (offset + limit)
+   539				if remaining > 0:
+   540					lines.append(f"... ({remaining} more lines)") 
+   541			# 使用 "\n" 将列表中的行重新拼接为一个字符串
+   542			return "\n".join(lines) 
+   543		except Exception as e:
+   544			return f"ERROR: {e}"
+   545	
+   546	# 写文件
+   547	# path: 写入的文件路径 content: 需要写入的内容
+   548	def run_write(path: str, content: str) -> str:
+   549		try:
+   550			file_path = safe_path(path)
+   551			file_path.parent.mkdir(parents=True, exist_ok=True) # 如果父目录们不存在就创建他们，存在就继续下一步
+   552			file_path.write_text(content)
+   553			return f"Write {len(content)} bytes to {path}."
+   554		except Exception as e:
+   555			return f"ERROR: {e}"
+   556	
+   557	# 编辑路径制定文件的制定文件内容为新内容
+   558	# path: 要编辑的文件路径 old_text: 准备编辑的原始内容部分，new_text: 新的内容
+   559	def run_edit(path: str, old_text: str, new_text: str) -> str:
+   560		try:
+   561			file_path = safe_path(path)
+   562			text = file_path.read_text() # 读取出文件中的所有内容通
+   563			if old_text not in text: # 文件中没有准备编辑的部分
+   564				return f"ERROR: text not found in {path}."
+   565			file_path.write_text(text.replace(old_text, new_text))
+   566			return f"Edited {path}"
+   567		except Exception as e:
+   568			return f"ERROR: {e}"
+   569	
+   570	# 在工作文件夹搜索匹配指定模式的文件
+   571	# pattern: 要匹配的模式
+   572	def run_glob(pattern: str) -> str:
+   573		import glob as g
+   574		try:
+   575			result = []
+   576			for match in g.glob(pattern, root_dir=WORKDIR):
+   577				if (WORKDIR / match).resolve().is_relative_to(WORKDIR): # 防止被符号链接等方式引导出工作目录
+   578					result.append(match)
+   579			return "\n".join(result) if result else "(no matches)" # 如果有匹配项，拼接为字符串
+   580		except Exception as e:
+   581			return f"ERROR: {e}"
+   582	
+   583	
+   584	
+   585	def run_todo_write(todos: list) -> str:
+   586		global CURRENT_TODOS
+   587		# 使用大模型输出的任务状态（所有任务的状态）覆盖本地记录
+   588		CURRENT_TODOS = todos
+   589		lines = ["\n## Current Tasks"]
+   590		for t in CURRENT_TODOS:
+   591			icon = {"pending": "⏸️", "in_progress": "➡️", "completed": "✅"}[t["status"]] # 为t中的status匹配一个合适的图标
+   592			lines.append(f" [{icon}]{t['content']}")
+   593	
+   594		print("\n".join(lines))
+   595		return f"Updated {len(CURRENT_TODOS)} tasks."
+   596	
+   597	SUB_TOOLS = [
+   598		{
+   599		"type": "function", # 声明工具类型
+   600		"function": { # 具体定义包裹在 function 字段中
+   601			"name": "bash",
+   602			"description": "Run a shell command.",
+   603			"parameters": { # 定义该工具接收的参数格式 (JSON Schema规范)
+   604				"type": "object", # 规定所有的参数要打包成一个 JSON 对象 (类似于 Python 字典)
+   605				"properties": {  # 规定这个对象里面包含哪些具体的字段 
+   606					"command": { # 字段名：command
+   607						"type": "string", # 规定 command 必须是字符串
+   608						"description": "The shell command to execute." # 对大模型解释这个字段的具体用途
+   609					}
+   610				},
+   611				"required": ["command"] # 必填项列表：强制模型在调用时必须提供 "command" 字段，不能省略
+   612			}
+   613		}
+   614		},
+   615		{
+   616			"type": "function",
+   617			"function": {
+   618				"name": "read_file",
+   619				"description": "Read file content.",
+   620				"parameters": {
+   621					"type": "object",
+   622					"properties": {
+   623						"path": {
+   624							"type": "string",
+   625							"description": "The path to the file to read."
+   626						},
+   627						"offset": {
+   628							"type": "integer",
+   629							"description": "The starting line offset."
+   630						},
+   631						"limit": {
+   632							"type": "integer",
+   633							"description": "The number of lines to read."
+   634						}
+   635					},
+   636					"required": ["path"]
+   637				}
+   638			}
+   639		},
+   640		{
+   641			"type": "function",
+   642			"function": {
+   643				"name": "write_file",
+   644				"description": "Write content to a file.",
+   645				"parameters": {
+   646					"type": "object",
+   647					"properties": {
+   648						"path": {
+   649							"type": "string",
+   650							"description": "The path to file to write."
+   651						},
+   652						"content": {
+   653							"type": "string",
+   654							"description": "The content to write."
+   655						}
+   656					},
+   657					"required": ["path", "content"]
+   658				}
+   659			}
+   660		},
+   661		{
+   662			"type": "function",
+   663			"function": {
+   664				"name": "edit_file",
+   665				"description": "Replace exact text in a file once.",
+   666				"parameters": {
+   667					"type": "object",
+   668					"properties": {
+   669						"path": {
+   670							"type": "string",
+   671							"description": "The file to edit."
+   672						},
+   673						"old_text": {
+   674							"type": "string",
+   675							"description": "The original part to edit."
+   676						},
+   677						"new_text": {
+   678							"type": "string",
+   679							"description": "The new content to replace the old_text."
+   680						}
+   681					},
+   682					"required": ["path", "old_text", "new_text"]
+   683				}
+   684			}
+   685		},
+   686		{
+   687			"type": "function",
+   688			"function": {
+   689				"name": "glob",
+   690				"description": "Find files match a glob pattern.",
+   691				"parameters": {
+   692					"type": "object",
+   693					"properties": {
+   694						"pattern": {
+   695							"type": "string",
+   696							"description": "The pattern to match."
+   697						}
+   698					},
+   699					"required": ["pattern"]
+   700				}
+   701			}
+   702		}
+   703	]
+   704	
+   705	SUB_HANDLERS = {
+   706		"bash": run_bash, "read_file": run_read, "write_file": run_write,
+   707		"edit_file": run_edit, "glob": run_glob,
+   708	}
+   709	
+   710	def spawn_subagent(description: str) -> str:
+   711		print(f"\n\033[35m[Subagent spawned]\033[0m")
+   712		messages = [
+   713			{"role": "system", "content": SUB_SYSTEM},
+   714			{"role": "user", "content": description}
+   715			] # 定义一个干净的上下文，让其专注分配到的任务
+   716		
+   717		for _ in range(30):
+   718			response = client.chat.completions.create(
+   719				model=PRIMARY_MODEL,
+   720				tools=SUB_TOOLS,
+   721				messages=messages,
+   722				max_tokens=8000,
+   723			)
+   724			# 2. 获取模型的回复对象
+   725			response_msg = response.choices[0].message
+   726			# 将其清洗为纯净的字典
+   727			dict_response_msg = response_msg.model_dump(exclude_none=True)
+   728			# 3. 将模型回复追加到请求中
+   729			messages.append(dict_response_msg)
+   730			if response.choices[0].finish_reason != "tool_calls":
+   731				break
+   732	
+   733			for tool_call in response_msg.tool_calls:
+   734				blocked_reason = trigger_hooks("PreToolUse", tool_call)
+   735				if blocked_reason:
+   736					messages.append({
+   737						"role": "tool",
+   738						"tool_call_id": tool_call.id,
+   739						"content": blocked_reason
+   740					})
+   741					continue # 被屏蔽，跳过工具执行
+   742				# 1) 解析参数
+   743				args = json.loads(tool_call.function.arguments)
+   744				# 2) 从分发表中获取要调用的工具函数
+   745				handler = SUB_HANDLERS.get(tool_call.function.name)
+   746	
+   747				# 3) 执行工具
+   748				if handler:
+   749					output = handler(**args)
+   750					# 工具执行后Hook
+   751					trigger_hooks("PostToolUse", tool_call, output)
+   752					print(f"  \033[90m[sub] {tool_call.function.name}: {str(output)[:100]}\033[0m")
+   753	
+   754				else:
+   755					# 防御机制：大模型有可能幻觉出一个不存在的工具，我们要把它接住
+   756					output = f"Error: Unknown tool \"{tool_call.function.name}\""
+   757					print(f"\033[31m> 未知工具: {tool_call.function.name}\033[0m")
+   758	
+   759					# 将工具的执行结果添加到请求中 (无论成功还是未知工具，都必须回传)
+   760				messages.append({
+   761					"role": "tool",
+   762					"tool_call_id": tool_call.id,
+   763					"content": str(output)
+   764				})
+   765				# 循环继续
+   766		
+   767		print(f"\033[35m[Subagent done]\033[0m")
+   768		# 返回总结
+   769		return response_msg.content or "Sub-agent finished without final text."
+   770	
+   771	def load_skill(name: str) -> str:
+   772		"""根据提供的名称加载对应的SKILL内容"""
+   773		skill = SKILL_REGISTRY.get(name)
+   774		if not skill:
+   775			return f"Skill: {name} not found!"
+   776		return skill["content"]
+   777	
+   778	# ======================================================
+   779	
+   780	# ======================================================
+   781	#   工具分发
+   782	TOOLS = [
+   783		{
+   784		"type": "function", # 声明工具类型
+   785		"function": { # 具体定义包裹在 function 字段中
+   786			"name": "bash",
+   787			"description": "Run a shell command.",
+   788			"parameters": { # 定义该工具接收的参数格式 (JSON Schema规范)
+   789				"type": "object", # 规定所有的参数要打包成一个 JSON 对象 (类似于 Python 字典)
+   790				"properties": {  # 规定这个对象里面包含哪些具体的字段 
+   791					"command": { # 字段名：command
+   792						"type": "string", # 规定 command 必须是字符串
+   793						"description": "The shell command to execute." # 对大模型解释这个字段的具体用途
+   794					}
+   795				},
+   796				"required": ["command"] # 必填项列表：强制模型在调用时必须提供 "command" 字段，不能省略
+   797			}
+   798		}
+   799		},
+   800		{
+   801			"type": "function",
+   802			"function": {
+   803				"name": "read_file",
+   804				"description": "Read file content.",
+   805				"parameters": {
+   806					"type": "object",
+   807					"properties": {
+   808						"path": {
+   809							"type": "string",
+   810							"description": "The path to the file to read."
+   811						},
+   812						"offset": {
+   813							"type": "integer",
+   814							"description": "The starting line offset."
+   815						},
+   816						"limit": {
+   817							"type": "integer",
+   818							"description": "The number of lines to read."
+   819						}
+   820					},
+   821					"required": ["path"]
+   822				}
+   823			}
+   824		},
+   825		{
+   826			"type": "function",
+   827			"function": {
+   828				"name": "write_file",
+   829				"description": "Write content to a file.",
+   830				"parameters": {
+   831					"type": "object",
+   832					"properties": {
+   833						"path": {
+   834							"type": "string",
+   835							"description": "The path to file to write."
+   836						},
+   837						"content": {
+   838							"type": "string",
+   839							"description": "The content to write."
+   840						}
+   841					},
+   842					"required": ["path", "content"]
+   843				}
+   844			}
+   845		},
+   846		{
+   847			"type": "function",
+   848			"function": {
+   849				"name": "edit_file",
+   850				"description": "Replace exact text in a file once.",
+   851				"parameters": {
+   852					"type": "object",
+   853					"properties": {
+   854						"path": {
+   855							"type": "string",
+   856							"description": "The file to edit."
+   857						},
+   858						"old_text": {
+   859							"type": "string",
+   860							"description": "The original part to edit."
+   861						},
+   862						"new_text": {
+   863							"type": "string",
+   864							"description": "The new content to replace the old_text."
+   865						}
+   866					},
+   867					"required": ["path", "old_text", "new_text"]
+   868				}
+   869			}
+   870		},
+   871		{
+   872			"type": "function",
+   873			"function": {
+   874				"name": "glob",
+   875				"description": "Find files match a glob pattern.",
+   876				"parameters": {
+   877					"type": "object",
+   878					"properties": {
+   879						"pattern": {
+   880							"type": "string",
+   881							"description": "The pattern to match."
+   882						}
+   883					},
+   884					"required": ["pattern"]
+   885				}
+   886			}
+   887		},
+   888		{
+   889			"type": "function",
+   890			"function": {
+   891				"name": "todo_write",
+   892				"description": "Create and manage a task list.",
+   893				"parameters": {
+   894					"type": "object",
+   895					"properties": {
+   896						"todos": {
+   897							"type": "array",
+   898							"description": "The full list of tasks to update.",
+   899							"items": {
+   900								"type": "object",
+   901								"properties": {
+   902									"content": {
+   903										"type": "string"
+   904									},
+   905									"status": {
+   906										"type": "string",
+   907										"enum": ["pending", "in_progress", "completed"]
+   908									}
+   909								},
+   910								"required": ["content", "status"]
+   911							}
+   912						}
+   913					},
+   914					"required": ["todos"]
+   915				}
+   916			}
+   917		},
+   918		{
+   919			"type": "function",
+   920			"function": {
+   921				"name": "task",
+   922				"description": "Launch a subagent to handle a complex subtask. Returns only the final conclusion.",
+   923				"parameters": {
+   924					"type": "object",
+   925					"properties": {
+   926						"description": {
+   927							"type": "string",
+   928							"description": "The prompt for subagent, descripting the task to do."
+   929						}
+   930					},
+   931					"required": ["description"]
+   932				}
+   933			}
+   934		},
+   935		{
+   936			"type": "function",
+   937			"function": {
+   938				"name": "load_skill",
+   939				"description": "load the full content of skill.",
+   940				"parameters": {
+   941					"type": "object",
+   942					"properties": {
+   943						"name" : {
+   944							"type": "string",
+   945							"description": "The name of the skill to load."
+   946						}    
+   947					},
+   948					"required": ["name"]
+   949				}
+   950			}
+   951		},
+   952		{
+   953			"type": "function",
+   954			"function": {
+   955				"name": "compact",
+   956				"description": "Summarize earlier conversation to free context space.",
+   957				"parameters": {
+   958					"type": "object",
+   959					"properties": {
+   960						"focus": {
+   961							"type": "string"
+   962						}
+   963					}
+   964				}
+   965			}
+   966		}
+   967	]
+   968	
+   969	TOOLHANDLERS = {
+   970		"bash": run_bash,
+   971		"read_file": run_read,
+   972		"write_file": run_write,
+   973		"edit_file": run_edit,
+   974		"glob": run_glob,
+   975		"todo_write": run_todo_write,
+   976		"task": spawn_subagent,
+   977		"load_skill": load_skill
+   978	}
+   979	
+   980	# ======================================================
+   981	#   执行前的权限检查：拒绝列表 -> 规则匹配 -> 用户审批
+   982	# 1. 硬拒绝列表
+   983	DENY_LIST = [
+   984		"rm -rf /", "sudo", "shutdown", "reboot",
+   985		"mkfs", "dd if=", "> /dev/sda",
+   986	]
+   987	 
+   988	def check_deny_list(command: str) -> str | None:
+   989		for pattern in DENY_LIST:
+   990			if pattern in command:
+   991				return f"Blocked: \"{pattern}\" is on the deny list."
+   992		return None
+   993	
+   994	# 2. 规则匹配
+   995	# 描述什么时候需要询问用户，每条规则制定工具与检查条件
+   996	PERMISSION_RULES = [
+   997		{
+   998			"tools": ["write_file", "edit_file"],
+   999			"check": lambda args: not (WORKDIR / args.get("path", "")).resolve().is_relative_to(WORKDIR),
+  1000			"message": "Writing outside workspace."
+  1001		},
+  1002		{
+  1003			"tools": ["bash"],
+  1004			"check": lambda args: any(kw in args.get("command", "") for kw in ["rm ", "> /etc/", "chmod 777"]),
+  1005			"message": "Potentially destructive command."
+  1006		}
+  1007	]
+  1008	
+  1009	def check_rules(tool_name: str, args: dict) -> str | None:
+  1010		for rule in PERMISSION_RULES:
+  1011			if tool_name in rule["tools"] and rule["check"](args):
+  1012				return rule["message"]
+  1013		return None
+  1014	
+  1015	# 3. 规则命中后，暂停等待用户确认
+  1016	def ask_user(tool_name: str, args: dict, reason: str) -> str:
+  1017		print(f"\n ⚠️ {reason}")
+  1018		print(f"    Tool: {tool_name}({args})")
+  1019		choice = input("    Allow? (Y/N) ").strip().lower()
+  1020		return "allow" if choice in ("y","yes") else "deny"
+  1021	
+  1022	# 将三道闸门串在一起
+  1023	def permission_hook(tool_call) -> str | None:
+  1024		# 硬拒绝
+  1025		args = json.loads(tool_call.function.arguments)
+  1026		if tool_call.function.name == "bash":
+  1027			reason = check_deny_list(args.get("command", ""))
+  1028			if reason:
+  1029				print(f"\n ⛔️ {reason}")
+  1030				return reason
+  1031			
+  1032		# 规则匹配 -> 用户审批
+  1033		reason = check_rules(tool_call.function.name, args)
+  1034		if reason:
+  1035			decision = ask_user(tool_call.function.name, args, reason)
+  1036			if decision == "deny":
+  1037				print("Permission denied by user.")
+  1038				return "Permission denied by user."
+  1039			
+  1040		return None
+  1041	
+  1042	# hook注册
+  1043	HOOKS = {
+  1044		"UserPromptSubmit": [], # 用户提交提示词之后，进入LLM之前（典型用途：输入验证，注入上下文）
+  1045		"PreToolUse": [], # 工具执行之前（权限检查，日志记录）
+  1046		"PostToolUse": [], # 工具调用之后（输出检查、副作用（自动git add等））
+  1047		"Stop": [] # 循环即将退出时（收尾清理）
+  1048	}
+  1049	
+  1050	def register_hook(event: str, callback):
+  1051		HOOKS[event].append(callback)
+  1052	
+  1053	def trigger_hooks(event: str, *args):
+  1054		for call_back in HOOKS[event]:
+  1055			output = call_back(*args)
+  1056			if output is not None:
+  1057				return output
+  1058			
+  1059		return None
+  1060	
+  1061	# UserPromptSubmit 
+  1062	# 只进行日志演示
+  1063	def context_inject_hook(query: str) -> str | None:
+  1064		"""Inject current working directory info into every prompt."""
+  1065		print(f"\033[90m[HOOK]   UserPromptSubmit: working in {WORKDIR}\033[0m")
+  1066		return None # return None = no modification, let prompt through
+  1067	
+  1068	# 日志记录hook
+  1069	def log_hook(tool_call):
+  1070		args = json.loads(tool_call.function.arguments)
+  1071		print(f"[HOOK]  ")
+  1072		# 根据工具类型，只打印最关键的参数
+  1073		if tool_call.function.name == "bash":
+  1074			print(f"\033[33mbash$ {args.get('command')}\033[0m")
+  1075		elif tool_call.function.name == "read_file":
+  1076			limit_info = f" (limit={args.get('limit')})" if args.get("limit") else ""
+  1077			print(f"\033[33m> read_file: {args.get('path')}{limit_info}\033[0m")
+  1078		elif tool_call.function.name == "write_file":
+  1079			print(f"\033[33m> write_file: {args.get('path')}\033[0m")
+  1080		elif tool_call.function.name == "edit_file":
+  1081			print(f"\033[33m> edit_file: {args.get('path')}\033[0m")
+  1082		elif tool_call.function.name == "glob":
+  1083			print(f"\033[33m> glob: {args.get('pattern')}\033[0m")
+  1084		else:
+  1085			print(f"\033[33m> {tool_call.function.name}({args})\033[0m")
+  1086	
+  1087	def large_output_hook(tool_call, output):
+  1088		if len(str(output)) > 100000:
+  1089			print(f"[HOOK]  ⚠️ Large output from {tool_call.function.name}.")
+  1090	
+  1091	def summary_hook(messages: list) -> str | None:
+  1092		"""Print a summary when the loop is about to stop."""
+  1093		# 直接统计 messages 列表中，类型是字典且 role 为 tool 的元素个数
+  1094		tool_count = sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "tool")
+  1095		
+  1096		print(f"\033[90m[HOOK] Stop: session used {tool_count} tool calls\033[0m")
+  1097		return None   # return None = allow stop, return string = force continuation
+  1098	
+  1099	register_hook("UserPromptSubmit", context_inject_hook)
+  1100	register_hook("PreToolUse", permission_hook)
+  1101	register_hook("PreToolUse", log_hook)
+  1102	register_hook("PostToolUse", large_output_hook)
+  1103	register_hook("Stop", summary_hook)
+  1104	
+  1105	# ================================================
+  1106	# 四级上下文压缩管线
+  1107	
+  1108	CONTEXT_LIMIT = 50000
+  1109	KEEP_RECENT = 3
+  1110	PERSIST_THRESHOLD = 30000
+  1111	
+  1112	def estimate_size(msgs) -> int :
+  1113		"""估算上下文大小（字符数）"""
+  1114		return len(str(msgs))
+  1115	
+  1116	def _message_has_tool_use(msg) -> bool:
+  1117		"""判断该消息是否为大模型发起的工具调用请求"""
+  1118		if msg.get("role") != "assistant":
+  1119			return False
+  1120		return bool(msg.get("tool_call"))
+  1121		
+  1122	def _is_tool_result_message(msg) -> bool:
+  1123		"""判断这条消息是否为回传给大模型的工具调用结果"""
+  1124		return isinstance(msg, dict) and msg.get("role") == "tool"
+  1125	
+  1126	# L1: 如果message列表中的消息数量超出阈值，保留头部3条和尾部max_messages - 3条，裁剪中间消息
+  1127	def snip_compact(messages, max_messages = 50):
+  1128		"""如果message列表中的消息数量超出阈值，保留头部3条和尾部max_messages - 3条，裁剪中间消息"""
+  1129		if len(messages) < max_messages:
+  1130			return messages
+  1131		keep_head , keep_tail = 3, max_messages - 3 # 保留的头尾消息数量'
+  1132		# 头部消息的结束标记和尾部消息的起始标记 (裁剪边界)
+  1133		head_end, tail_start = keep_head,len(messages) - keep_tail
+  1134		if head_end > 0 and _message_has_tool_use(messages[head_end-1]):
+  1135			# 如果要裁剪的边界是LLM的工具调用请求，那么下一条消息是工具调用结果，必须保证两者成对存在，而不是从中裁剪
+  1136			while head_end < max_messages and _is_tool_result_message(messages[head_end]):
+  1137				head_end += 1
+  1138	
+  1139		# 保证尾部裁剪边界也不会出现工具调用请求和工具调用结果被拆开
+  1140		if (tail_start > 0 and tail_start < len(messages)
+  1141			and _is_tool_result_message(messages[tail_start])
+  1142			and _message_has_tool_use(messages[tail_start - 1])
+  1143			):
+  1144			tail_start -= 1
+  1145		# 防御性判断：如果边界交叉，说明列表太短或全是连续工具调用，不进行裁剪
+  1146		if head_end > tail_start:
+  1147			return messages
+  1148		
+  1149		snipped = tail_start - head_end
+  1150		return messages[:head_end] + [{"role": "user", "content": f"snipped {snipped} messages"}] + messages[tail_start:]
+  1151	
+  1152	def collect_tool_results(messages):
+  1153		"""收集所有工具执行结果"""
+  1154		tool_results = []
+  1155		for msg in messages:
+  1156			if isinstance(msg, dict) and msg.get("role") == "tool":
+  1157				tool_results.append(msg)
+  1158		return tool_results
+  1159	
+  1160	# L2: 对旧的工具调用结果进行占位压缩
+  1161	def micro_compact(messages):
+  1162		"""对旧的工具调用结果进行占位压缩"""
+  1163		tool_results = collect_tool_results(messages)
+  1164		# 如果工具调用总次数还未达到阈值，直接返回
+  1165		if len(tool_results) <= KEEP_RECENT:
+  1166			return messages
+  1167		# 只保留最近KEPP_RECENT个工具调用结果，其他的全部用占位消息进行压缩
+  1168		for msg in tool_results[:-KEEP_RECENT]:
+  1169			# Python 字典是引用传递，直接修改 msg["content"] 就会修改原 messages 列表里的数据
+  1170			content = msg.get("content", "")
+  1171			if isinstance(content, str) and len(content) > 120:
+  1172				msg["content"] = "[Earlier tool result compacted. Re-run if needed.]"
+  1173		
+  1174		return messages
+  1175	
+  1176	# L3: 大输出落盘持久化
+  1177	# 将大输出写入文件中，只保留<persisted-output>标记和前2000字符的预览
+  1178	def persist_large_output(tool_call_id, output):
+  1179		"""将超大输出写入本地磁盘，只保留预览"""
+  1180		# 如果本次输出没用超过设定的阈值，直接返回
+  1181		if len(output) <= PERSIST_THRESHOLD:
+  1182			return output
+  1183		
+  1184		# 创建存放输出的文件夹（parents=True：如果目标目录的父级目录不存在，则递归创建所有中间目录， exist_ok=True：如果目标目录已经存在，不抛出异常，继续执行）
+  1185		TOOL_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+  1186		path = TOOL_RESULTS_DIR / f"{tool_call_id}.txt"
+  1187		if not path.exists(): 
+  1188			path.write_text(output)
+  1189		return f"<persisted-output>\nFull output: {path}\nPreview:\n{output[:2000]}\n</persisted-output>"
+  1190	
+  1191	def tool_result_budget(messages, max_bytes = 2000):
+  1192		"""控制最新一轮工具回执的总大小，字符数超过阈值则落盘"""
+  1193		if not messages:
+  1194			return messages
+  1195		
+  1196		# 1. 收集【最新一轮】的连续工具回执
+  1197		# 从消息列表末尾开始向前遍历，遇到非 tool 消息（如 assistant 请求）即刻停止
+  1198		recent_tool_msgs = []
+  1199		for msg in reversed(messages):
+  1200			if isinstance(msg, dict) and msg.get("role") == "tool":
+  1201				recent_tool_msgs.append(msg)
+  1202			else:
+  1203				break
+  1204			
+  1205		# 定义一个辅助函数来计算这批消息的总字符数
+  1206		def get_total_size(msgs):
+  1207			return sum(len(str(msg.get("content", ""))) for msg in msgs)
+  1208		
+  1209		# 检查总大小是否超出阈值
+  1210		total_size = get_total_size(recent_tool_msgs)
+  1211		if total_size <= max_bytes:
+  1212			return messages
+  1213		
+  1214		# 超标则按照content长度降序排序（优先压缩最长的内容）
+  1215		ranked_content = sorted(recent_tool_msgs, key= lambda m: len(str(m.get("content", ""))), reverse=True)
+  1216		for msg in ranked_content:
+  1217			if total_size <= max_bytes:
+  1218				break
+  1219			content = str(msg.get("content", ""))
+  1220			if len(content) <= PERSIST_THRESHOLD:
+  1221				continue
+  1222			# 获取工具调用id
+  1223			tid = msg.get("tool_call_id", "unknown")
+  1224			# 执行持久化
+  1225			msg["content"] = persist_large_output(tid, content)
+  1226			# 重新计算工具输出的大小
+  1227			total_size = get_total_size(recent_tool_msgs)
+  1228	
+  1229		return messages
+  1230	
+  1231	# L4: autoCompact: LLM全量摘要
+  1232	def write_transcript(messages):
+  1233		"""将完整对话历史追加到json文件中"""
+  1234		TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
+  1235		path = TRANSCRIPT_DIR / f"transcript_{int(time.time())}.json"
+  1236		with path.open("w", encoding="utf-8") as f:
+  1237			for msg in messages:
+  1238				f.write(json.dumps(msg, default=str, ensure_ascii=False) + "\n")
+  1239		return path
+  1240	
+  1241	import json
+  1242	
+  1243	def summarize_history(messages):
+  1244	    """调用 LLM 对历史对话生成摘要"""
+  1245	    
+  1246	    # 优化：提取纯文本对话而非残缺 JSON，容错率更高，更省 Token
+  1247	    dialogue_lines = []
+  1248	    # 限制只取最近 50 条消息进行摘要，防止摘要本身超载
+  1249	    for m in messages[-50:]:
+  1250	        role = m.get("role", "unknown")
+  1251	        # 限制单条消息长度，防止某条长代码刷屏
+  1252	        content = str(m.get("content", ""))[:2000] 
+  1253	        dialogue_lines.append(f"{role}: {content}")
+  1254	        
+  1255	    conversation = "\n".join(dialogue_lines)
+  1256	    
+  1257	    # 提示词结构保持不变，很优秀
+  1258	    prompt = ("Summarize this coding-agent conversation so work can continue.\n"
+  1259	              "Preserve: 1. current goal, 2. key findings/decisions, 3. files read/changed, "
+  1260	              "4. remaining work, 5. user constraints.\nBe compact but concrete.\n\n" 
+  1261	              f"{conversation}")
+  1262	              
+  1263	    try:
+  1264	        response = client.chat.completions.create(
+  1265	            model=PRIMARY_MODEL,
+  1266	            messages=[{"role": "user", "content": prompt}],
+  1267	            max_tokens=8000
+  1268	        )
+  1269	        return response.choices[0].message.content.strip() or "(empty summary)"
+  1270	    except Exception as e:
+  1271	        print(f"\033[31m[Summary Failed: {e}]\033[0m")
+  1272	        return "(Summary generation failed due to API error.)"
+  1273	
+  1274	def compact_history(messages):
+  1275	    """只做一件事：生成摘要，返回纯净的新历史"""
+  1276	    if not messages: return []
+  1277	    write_transcript(messages)
+  1278	    summary = summarize_history(messages)
+  1279	    
+  1280	    return [{"role": "user", "content": f"[System Context: Conversation history has been compacted to save tokens.]\n\nSummary:\n{summary}"}]
+  1281	
+  1282	# 紧急情况：API 还是返回 prompt_too_long（413），上下文增长速度快于压缩触发速度时
+  1283	def reactive_compact(messages):
+  1284		"""响应式上下文压缩：当API抛出 prompt_too_long 错误时触发, 调用LLM进行上下文摘要"""
+  1285		transcript_path = write_transcript(messages)
+  1286	
+  1287		# 找出列表尾部最近的五条消息
+  1288		tail_start = max(0, len(messages) - 5)
+  1289		# 边界保护：确保不会将模型的工具调用请求和工具执行结果切分开
+  1290		if (tail_start > 0 and tail_start < len(messages)
+  1291			and _is_tool_result_message(messages[tail_start])
+  1292			and _message_has_tool_use(messages[tail_start - 1])):
+  1293			tail_start -= 1
+  1294	
+  1295		# 对前面的历史消息进行摘要
+  1296		summary = summarize_history(messages[:tail_start])
+  1297	
+  1298		# 将历史对话摘要与尾部的最新消息拼接在一起
+  1299		return [{"role": "user", "content": f"[Reactive compact]\n\n{summary}"}, *messages[tail_start:]]
+  1300	
+  1301	
+  1302	# ================================================
+  1303	
+  1304	rounds_since_todo = 0
+  1305	MAX_REACTIVE_RETRIES = 1  # 响应式上下文压缩的最大重试次数
+  1306	
+  1307	def agent_loop(messages, context):
+  1308		"""
+  1309		主循环：
+  1310		+----------+      +-------+      +---------+
+  1311		|   User   | ---> |  LLM  | ---> |  Tool   |
+  1312		|  prompt  |      |       |      | execute |
+  1313		+----------+      +---+---+      +----+----+
+  1314							  ^               |
+  1315							  |   tool_result |
+  1316							  +---------------+
+  1317							  (loop continues)
+  1318		将工具执行结果追加到message中，再次输入给LLM
+  1319		"""
+  1320		global rounds_since_todo
+  1321		# 为当前轮对话注入相关记忆
+  1322		memories_content = load_memories(messages)
+  1323		# 找到最新一条消息
+  1324		memory_turn = len(messages) - 1 if messages and isinstance(messages[-1].get("content"), str) else None
+  1325		# 构建系统提示词
+  1326		system = get_system_prompt(context)
+  1327		state = RecoveryState()
+  1328		max_tokens = DEFAULT_MAX_TOKENS
+  1329		while (True):
+  1330			# 在进行上下文压缩钱，保存当前消息列表的快照，以便后续的记忆提取
+  1331			messages_snap_shot = [dict(m) for m in messages]
+  1332			# L3: 大输出持久化 触发条件：最新一轮的工具调用结果（可能是连续消息）的字符数超过阈值
+  1333			messages[:] = tool_result_budget(messages)
+  1334			# L1: 压缩中间上下文 触发条件：消息列表 messages 中的消息数量超过阈值，保留头部3条尾部47条消息，裁剪中间消息（保证裁剪边界不会将工具调用与调用结果拆开）
+  1335			messages[:] = snip_compact(messages)
+  1336			# L2: 对旧的工具执行结果进行占位压缩 触发条件：只要消息列表中的工具调用结果超过阈值 KEEP_RECENT ，就只保留最新 KEEP_RECENT 其余的全部用占位消息替代
+  1337			messages[:] = micro_compact(messages)
+  1338			# L4: 消息总长度还是超过阈值，触发LLM摘要
+  1339			if estimate_size(messages) > CONTEXT_LIMIT:
+  1340				print("[auto compact]")
+  1341				messages[:] = compact_history(messages)
+  1342	
+  1343			# 增加Nag reminder，模型连续三轮没调用todo_write，自动注入一条提醒
+  1344			if rounds_since_todo >= 3 and messages:
+  1345				messages.append({
+  1346					"role": "user",
+  1347					"content": "<reminder>Update your todos.</reminder>"
+  1348				})
+  1349				rounds_since_todo = 0
+  1350	
+  1351			try:
+  1352				request_messages = messages.copy()
+  1353				# 保证本轮注入的记忆不会留在历史消息列表中污染消息上下文
+  1354				if memories_content and memory_turn is not None and memory_turn < len(messages):
+  1355					request_messages[memory_turn] = {
+  1356						**messages[memory_turn],
+  1357						"content": memories_content + "\n\n" + messages[memory_turn]["content"]
+  1358					}
+  1359				# 无论前面有没有注入记忆，把 System 塞在最开头
+  1360				request_messages.insert(0, {"role": "system", "content": system})
+  1361				# 1. 调用LLM
+  1362				response = with_retry(
+  1363					lambda mt = max_tokens, mdl = state.current_model:
+  1364					client.chat.completions.create(
+  1365						model=mdl,
+  1366						messages=request_messages,
+  1367						tools=TOOLS,
+  1368						max_tokens=mt
+  1369					),
+  1370					state=state
+  1371				)
+  1372			except Exception as e :
+  1373				# 提示词超出限制 -> 响应式上下文压缩
+  1374				if is_prompt_too_long_error(e):
+  1375					if not state.has_attempted_reactive_compact: # 先尝试压缩
+  1376						messages[:] = reactive_compact(messages)
+  1377						state.has_attempted_reactive_compact = True
+  1378						continue
+  1379					# 已经尝试过压缩了，再次压缩无意义
+  1380					print("  \033[31m[unrecoverable] still too long after compact\033[0m")
+  1381					messages.append({"role": "assistant", "content": "[Error] Context too large, cannot continue."})
+  1382					return
+  1383				# 无法恢复的错误
+  1384				name = type(e).__name__
+  1385				print(f"  \033[31m[unrecoverable] {name}: {str(e)[:100]}\033[0m")
+  1386				messages.append({"role": "assistant", "content": f"[Error] {name}: {str(e)[:200]}"})
+  1387				return
+  1388			
+  1389			# 输出token达到限制
+  1390			finish_reason = response.choices[0].finish_reason
+  1391			if finish_reason == "length":
+  1392				if not state.has_escalated: # 如果还没有启用升级的输出token限制，升级输出并重试
+  1393					state.has_escalated = True
+  1394					max_tokens = ESCALATED_MAX_TOKENS
+  1395					print(f"  \033[33m[max_tokens] escalating"
+  1396						f" {DEFAULT_MAX_TOKENS} -> {ESCALATED_MAX_TOKENS}\033[0m")
+  1397					continue
+  1398				# 已经启用了升级的输出限制，但依然碰到输出被截断的错误，只能保存已经输出的内容，让模型继续输出
+  1399		

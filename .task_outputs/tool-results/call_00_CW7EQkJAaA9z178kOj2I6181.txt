@@ -1,0 +1,1065 @@
+		if not match:
+			return
+		items = json.loads(match.group())
+
+		# 删除旧记忆文件
+		for f in MEMORY_DIR.glob("*.md"):
+			if f.name != "MEMORY.md": # 保留MEMORY.md
+				f.unlink() # 删除文件
+
+		for mem in items:
+			name = mem.get("name", f"memory_{int(time.time())}")
+			descrip = mem.get("description", "")
+			mem_type = mem.get("type", "")
+			body = mem.get("body", "")
+			if descrip and body:
+				write_memory_file(name, mem_type, descrip, body)
+		print(f"\033[33m[Memory: consolidated {len(old_files) - len(items)} memories.]\033[0m")
+	except Exception:
+		pass
+
+def _scan_skills():
+	"""扫描skills，并将其元数据与内容存入内存"""
+	if not SKILLS_DIR.exists():
+		return
+	for d in sorted(SKILLS_DIR.iterdir()):
+		if not d.is_dir():
+			continue
+		manifest = d / "SKILL.md"
+		if manifest.exists():
+			raw = manifest.read_text()
+			meta, body = _parse_frontmatter(raw)
+			name = meta.get("name", d.name)
+			description = meta.get("description", raw.split("\n")[0].lstrip("#").strip()) # 从meta中提取描述，如果不存在，就从原始数据中尝试提取第一行数据（去掉#和前后空格）
+			SKILL_REGISTRY[name] = {"name": name, "description": description, "content": raw}
+
+_scan_skills()
+
+def list_skills() -> str:
+	"""列出所有SKILLS"""
+	if not SKILL_REGISTRY:
+		return "(no skills found)"
+	return "\n".join(f"-    **{skill['name']}: {skill['description']}** " for skill in SKILL_REGISTRY.values())
+
+# subagent system prompt
+SUB_SYSTEM = (
+	f"You are a coding agent at {WORKDIR}. "
+	"Complete the task you were given, then return a concise summary. "
+	"Do not delegate further." # 别再分派了
+)
+
+# bash
+def run_bash(command: str) -> str:
+	"""Run bash command"""
+	dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
+
+	if any(d in command for d in dangerous):
+		return "ERROR: dangerous command blocked!"
+	
+	try:
+		result = subprocess.run(command, # 要执行的命令
+								shell=True, # 传递给shell执行
+								cwd=os.getcwd(), # 工作目录固定在当前工作目录执行
+								capture_output=True, # 捕获输出，而不是输出到终端
+								text=True, # 将输出自动解码为字符串
+								timeout=120) # 防止卡死
+		out = (result.stdout + result.stderr).strip()
+		return out[:50000] if out else "(no output)" # 将输出返回
+	except subprocess.TimeoutExpired:
+		return "ERROR: timeout!"
+	except (FileNotFoundError, OSError) as e:
+		return f"ERROR: {e}"
+	
+def safe_path(p: str) -> Path:
+	# 将工作目录路径与输入路径智能地拼接起来
+	path = (WORKDIR / p).resolve() # 将拼接起来的的路径解析为绝对路径
+	try:
+		path.relative_to(WORKDIR) # 如果计算出来的目标路径不在工作目录下，则直接抛出异常
+	except ValueError:
+		raise ValueError(f"Path escape workspace: {p}")
+	return path
+
+# 读文件
+# path: 读取文件的路径 limit: 读取的行数
+def run_read(path: str, offset: int = 0,limit: int | None = None) -> str: # limit 可以不传值，默认为None，传入则必须为int
+	try:
+		# 读取安全路径指示的文件，并将其按 \n 切开组成一个列表
+		lines = safe_path(path).read_text().splitlines() 
+		total_lines = len(lines) # 总行数
+
+		# 处理offset
+		if offset and offset > 0:
+			lines = lines[offset:]
+
+		if limit and limit < len(lines):
+			# 如果传入的行数合法，则按该行数截断并添加提示信息（剩余行数）
+			lines = lines[:limit] 
+			# 计算底部还剩下多少行没读完
+			remaining = total_lines - (offset + limit)
+			if remaining > 0:
+				lines.append(f"... ({remaining} more lines)") 
+		# 使用 "\n" 将列表中的行重新拼接为一个字符串
+		return "\n".join(lines) 
+	except Exception as e:
+		return f"ERROR: {e}"
+
+# 写文件
+# path: 写入的文件路径 content: 需要写入的内容
+def run_write(path: str, content: str) -> str:
+	try:
+		file_path = safe_path(path)
+		file_path.parent.mkdir(parents=True, exist_ok=True) # 如果父目录们不存在就创建他们，存在就继续下一步
+		file_path.write_text(content)
+		return f"Write {len(content)} bytes to {path}."
+	except Exception as e:
+		return f"ERROR: {e}"
+
+# 编辑路径制定文件的制定文件内容为新内容
+# path: 要编辑的文件路径 old_text: 准备编辑的原始内容部分，new_text: 新的内容
+def run_edit(path: str, old_text: str, new_text: str) -> str:
+	try:
+		file_path = safe_path(path)
+		text = file_path.read_text() # 读取出文件中的所有内容通
+		if old_text not in text: # 文件中没有准备编辑的部分
+			return f"ERROR: text not found in {path}."
+		file_path.write_text(text.replace(old_text, new_text))
+		return f"Edited {path}"
+	except Exception as e:
+		return f"ERROR: {e}"
+
+# 在工作文件夹搜索匹配指定模式的文件
+# pattern: 要匹配的模式
+def run_glob(pattern: str) -> str:
+	import glob as g
+	try:
+		result = []
+		for match in g.glob(pattern, root_dir=WORKDIR):
+			if (WORKDIR / match).resolve().is_relative_to(WORKDIR): # 防止被符号链接等方式引导出工作目录
+				result.append(match)
+		return "\n".join(result) if result else "(no matches)" # 如果有匹配项，拼接为字符串
+	except Exception as e:
+		return f"ERROR: {e}"
+
+
+
+def run_todo_write(todos: list) -> str:
+	global CURRENT_TODOS
+	# 使用大模型输出的任务状态（所有任务的状态）覆盖本地记录
+	CURRENT_TODOS = todos
+	lines = ["\n## Current Tasks"]
+	for t in CURRENT_TODOS:
+		icon = {"pending": "⏸️", "in_progress": "➡️", "completed": "✅"}[t["status"]] # 为t中的status匹配一个合适的图标
+		lines.append(f" [{icon}]{t['content']}")
+
+	print("\n".join(lines))
+	return f"Updated {len(CURRENT_TODOS)} tasks."
+
+SUB_TOOLS = [
+	{
+	"type": "function", # 声明工具类型
+	"function": { # 具体定义包裹在 function 字段中
+		"name": "bash",
+		"description": "Run a shell command.",
+		"parameters": { # 定义该工具接收的参数格式 (JSON Schema规范)
+			"type": "object", # 规定所有的参数要打包成一个 JSON 对象 (类似于 Python 字典)
+			"properties": {  # 规定这个对象里面包含哪些具体的字段 
+				"command": { # 字段名：command
+					"type": "string", # 规定 command 必须是字符串
+					"description": "The shell command to execute." # 对大模型解释这个字段的具体用途
+				}
+			},
+			"required": ["command"] # 必填项列表：强制模型在调用时必须提供 "command" 字段，不能省略
+		}
+	}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "read_file",
+			"description": "Read file content.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"path": {
+						"type": "string",
+						"description": "The path to the file to read."
+					},
+					"offset": {
+						"type": "integer",
+						"description": "The starting line offset."
+					},
+					"limit": {
+						"type": "integer",
+						"description": "The number of lines to read."
+					}
+				},
+				"required": ["path"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "write_file",
+			"description": "Write content to a file.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"path": {
+						"type": "string",
+						"description": "The path to file to write."
+					},
+					"content": {
+						"type": "string",
+						"description": "The content to write."
+					}
+				},
+				"required": ["path", "content"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "edit_file",
+			"description": "Replace exact text in a file once.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"path": {
+						"type": "string",
+						"description": "The file to edit."
+					},
+					"old_text": {
+						"type": "string",
+						"description": "The original part to edit."
+					},
+					"new_text": {
+						"type": "string",
+						"description": "The new content to replace the old_text."
+					}
+				},
+				"required": ["path", "old_text", "new_text"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "glob",
+			"description": "Find files match a glob pattern.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"pattern": {
+						"type": "string",
+						"description": "The pattern to match."
+					}
+				},
+				"required": ["pattern"]
+			}
+		}
+	}
+]
+
+SUB_HANDLERS = {
+	"bash": run_bash, "read_file": run_read, "write_file": run_write,
+	"edit_file": run_edit, "glob": run_glob,
+}
+
+def spawn_subagent(description: str) -> str:
+	print(f"\n\033[35m[Subagent spawned]\033[0m")
+	messages = [
+		{"role": "system", "content": SUB_SYSTEM},
+		{"role": "user", "content": description}
+		] # 定义一个干净的上下文，让其专注分配到的任务
+	
+	for _ in range(30):
+		response = client.chat.completions.create(
+			model=PRIMARY_MODEL,
+			tools=SUB_TOOLS,
+			messages=messages,
+			max_tokens=8000,
+		)
+		# 2. 获取模型的回复对象
+		response_msg = response.choices[0].message
+		# 将其清洗为纯净的字典
+		dict_response_msg = response_msg.model_dump(exclude_none=True)
+		# 3. 将模型回复追加到请求中
+		messages.append(dict_response_msg)
+		if response.choices[0].finish_reason != "tool_calls":
+			break
+
+		for tool_call in response_msg.tool_calls:
+			blocked_reason = trigger_hooks("PreToolUse", tool_call)
+			if blocked_reason:
+				messages.append({
+					"role": "tool",
+					"tool_call_id": tool_call.id,
+					"content": blocked_reason
+				})
+				continue # 被屏蔽，跳过工具执行
+			# 1) 解析参数
+			args = json.loads(tool_call.function.arguments)
+			# 2) 从分发表中获取要调用的工具函数
+			handler = SUB_HANDLERS.get(tool_call.function.name)
+
+			# 3) 执行工具
+			if handler:
+				output = handler(**args)
+				# 工具执行后Hook
+				trigger_hooks("PostToolUse", tool_call, output)
+				print(f"  \033[90m[sub] {tool_call.function.name}: {str(output)[:100]}\033[0m")
+
+			else:
+				# 防御机制：大模型有可能幻觉出一个不存在的工具，我们要把它接住
+				output = f"Error: Unknown tool \"{tool_call.function.name}\""
+				print(f"\033[31m> 未知工具: {tool_call.function.name}\033[0m")
+
+				# 将工具的执行结果添加到请求中 (无论成功还是未知工具，都必须回传)
+			messages.append({
+				"role": "tool",
+				"tool_call_id": tool_call.id,
+				"content": str(output)
+			})
+			# 循环继续
+	
+	print(f"\033[35m[Subagent done]\033[0m")
+	# 返回总结
+	return response_msg.content or "Sub-agent finished without final text."
+
+def load_skill(name: str) -> str:
+	"""根据提供的名称加载对应的SKILL内容"""
+	skill = SKILL_REGISTRY.get(name)
+	if not skill:
+		return f"Skill: {name} not found!"
+	return skill["content"]
+
+# ======================================================
+
+# ======================================================
+#   工具分发
+TOOLS = [
+	{
+	"type": "function", # 声明工具类型
+	"function": { # 具体定义包裹在 function 字段中
+		"name": "bash",
+		"description": "Run a shell command.",
+		"parameters": { # 定义该工具接收的参数格式 (JSON Schema规范)
+			"type": "object", # 规定所有的参数要打包成一个 JSON 对象 (类似于 Python 字典)
+			"properties": {  # 规定这个对象里面包含哪些具体的字段 
+				"command": { # 字段名：command
+					"type": "string", # 规定 command 必须是字符串
+					"description": "The shell command to execute." # 对大模型解释这个字段的具体用途
+				}
+			},
+			"required": ["command"] # 必填项列表：强制模型在调用时必须提供 "command" 字段，不能省略
+		}
+	}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "read_file",
+			"description": "Read file content.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"path": {
+						"type": "string",
+						"description": "The path to the file to read."
+					},
+					"offset": {
+						"type": "integer",
+						"description": "The starting line offset."
+					},
+					"limit": {
+						"type": "integer",
+						"description": "The number of lines to read."
+					}
+				},
+				"required": ["path"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "write_file",
+			"description": "Write content to a file.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"path": {
+						"type": "string",
+						"description": "The path to file to write."
+					},
+					"content": {
+						"type": "string",
+						"description": "The content to write."
+					}
+				},
+				"required": ["path", "content"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "edit_file",
+			"description": "Replace exact text in a file once.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"path": {
+						"type": "string",
+						"description": "The file to edit."
+					},
+					"old_text": {
+						"type": "string",
+						"description": "The original part to edit."
+					},
+					"new_text": {
+						"type": "string",
+						"description": "The new content to replace the old_text."
+					}
+				},
+				"required": ["path", "old_text", "new_text"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "glob",
+			"description": "Find files match a glob pattern.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"pattern": {
+						"type": "string",
+						"description": "The pattern to match."
+					}
+				},
+				"required": ["pattern"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "todo_write",
+			"description": "Create and manage a task list.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"todos": {
+						"type": "array",
+						"description": "The full list of tasks to update.",
+						"items": {
+							"type": "object",
+							"properties": {
+								"content": {
+									"type": "string"
+								},
+								"status": {
+									"type": "string",
+									"enum": ["pending", "in_progress", "completed"]
+								}
+							},
+							"required": ["content", "status"]
+						}
+					}
+				},
+				"required": ["todos"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "task",
+			"description": "Launch a subagent to handle a complex subtask. Returns only the final conclusion.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"description": {
+						"type": "string",
+						"description": "The prompt for subagent, descripting the task to do."
+					}
+				},
+				"required": ["description"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "load_skill",
+			"description": "load the full content of skill.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"name" : {
+						"type": "string",
+						"description": "The name of the skill to load."
+					}    
+				},
+				"required": ["name"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "compact",
+			"description": "Summarize earlier conversation to free context space.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"focus": {
+						"type": "string"
+					}
+				}
+			}
+		}
+	}
+]
+
+TOOLHANDLERS = {
+	"bash": run_bash,
+	"read_file": run_read,
+	"write_file": run_write,
+	"edit_file": run_edit,
+	"glob": run_glob,
+	"todo_write": run_todo_write,
+	"task": spawn_subagent,
+	"load_skill": load_skill
+}
+
+# ======================================================
+#   执行前的权限检查：拒绝列表 -> 规则匹配 -> 用户审批
+# 1. 硬拒绝列表
+DENY_LIST = [
+	"rm -rf /", "sudo", "shutdown", "reboot",
+	"mkfs", "dd if=", "> /dev/sda",
+]
+ 
+def check_deny_list(command: str) -> str | None:
+	for pattern in DENY_LIST:
+		if pattern in command:
+			return f"Blocked: \"{pattern}\" is on the deny list."
+	return None
+
+# 2. 规则匹配
+# 描述什么时候需要询问用户，每条规则制定工具与检查条件
+PERMISSION_RULES = [
+	{
+		"tools": ["write_file", "edit_file"],
+		"check": lambda args: not (WORKDIR / args.get("path", "")).resolve().is_relative_to(WORKDIR),
+		"message": "Writing outside workspace."
+	},
+	{
+		"tools": ["bash"],
+		"check": lambda args: any(kw in args.get("command", "") for kw in ["rm ", "> /etc/", "chmod 777"]),
+		"message": "Potentially destructive command."
+	}
+]
+
+def check_rules(tool_name: str, args: dict) -> str | None:
+	for rule in PERMISSION_RULES:
+		if tool_name in rule["tools"] and rule["check"](args):
+			return rule["message"]
+	return None
+
+# 3. 规则命中后，暂停等待用户确认
+def ask_user(tool_name: str, args: dict, reason: str) -> str:
+	print(f"\n ⚠️ {reason}")
+	print(f"    Tool: {tool_name}({args})")
+	choice = input("    Allow? (Y/N) ").strip().lower()
+	return "allow" if choice in ("y","yes") else "deny"
+
+# 将三道闸门串在一起
+def permission_hook(tool_call) -> str | None:
+	# 硬拒绝
+	args = json.loads(tool_call.function.arguments)
+	if tool_call.function.name == "bash":
+		reason = check_deny_list(args.get("command", ""))
+		if reason:
+			print(f"\n ⛔️ {reason}")
+			return reason
+		
+	# 规则匹配 -> 用户审批
+	reason = check_rules(tool_call.function.name, args)
+	if reason:
+		decision = ask_user(tool_call.function.name, args, reason)
+		if decision == "deny":
+			print("Permission denied by user.")
+			return "Permission denied by user."
+		
+	return None
+
+# hook注册
+HOOKS = {
+	"UserPromptSubmit": [], # 用户提交提示词之后，进入LLM之前（典型用途：输入验证，注入上下文）
+	"PreToolUse": [], # 工具执行之前（权限检查，日志记录）
+	"PostToolUse": [], # 工具调用之后（输出检查、副作用（自动git add等））
+	"Stop": [] # 循环即将退出时（收尾清理）
+}
+
+def register_hook(event: str, callback):
+	HOOKS[event].append(callback)
+
+def trigger_hooks(event: str, *args):
+	for call_back in HOOKS[event]:
+		output = call_back(*args)
+		if output is not None:
+			return output
+		
+	return None
+
+# UserPromptSubmit 
+# 只进行日志演示
+def context_inject_hook(query: str) -> str | None:
+	"""Inject current working directory info into every prompt."""
+	print(f"\033[90m[HOOK]   UserPromptSubmit: working in {WORKDIR}\033[0m")
+	return None # return None = no modification, let prompt through
+
+# 日志记录hook
+def log_hook(tool_call):
+	args = json.loads(tool_call.function.arguments)
+	print(f"[HOOK]  ")
+	# 根据工具类型，只打印最关键的参数
+	if tool_call.function.name == "bash":
+		print(f"\033[33mbash$ {args.get('command')}\033[0m")
+	elif tool_call.function.name == "read_file":
+		limit_info = f" (limit={args.get('limit')})" if args.get("limit") else ""
+		print(f"\033[33m> read_file: {args.get('path')}{limit_info}\033[0m")
+	elif tool_call.function.name == "write_file":
+		print(f"\033[33m> write_file: {args.get('path')}\033[0m")
+	elif tool_call.function.name == "edit_file":
+		print(f"\033[33m> edit_file: {args.get('path')}\033[0m")
+	elif tool_call.function.name == "glob":
+		print(f"\033[33m> glob: {args.get('pattern')}\033[0m")
+	else:
+		print(f"\033[33m> {tool_call.function.name}({args})\033[0m")
+
+def large_output_hook(tool_call, output):
+	if len(str(output)) > 100000:
+		print(f"[HOOK]  ⚠️ Large output from {tool_call.function.name}.")
+
+def summary_hook(messages: list) -> str | None:
+	"""Print a summary when the loop is about to stop."""
+	# 直接统计 messages 列表中，类型是字典且 role 为 tool 的元素个数
+	tool_count = sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "tool")
+	
+	print(f"\033[90m[HOOK] Stop: session used {tool_count} tool calls\033[0m")
+	return None   # return None = allow stop, return string = force continuation
+
+register_hook("UserPromptSubmit", context_inject_hook)
+register_hook("PreToolUse", permission_hook)
+register_hook("PreToolUse", log_hook)
+register_hook("PostToolUse", large_output_hook)
+register_hook("Stop", summary_hook)
+
+# ================================================
+# 四级上下文压缩管线
+
+CONTEXT_LIMIT = 50000
+KEEP_RECENT = 3
+PERSIST_THRESHOLD = 30000
+
+def estimate_size(msgs) -> int :
+	"""估算上下文大小（字符数）"""
+	return len(str(msgs))
+
+def _message_has_tool_use(msg) -> bool:
+	"""判断该消息是否为大模型发起的工具调用请求"""
+	if msg.get("role") != "assistant":
+		return False
+	return bool(msg.get("tool_call"))
+	
+def _is_tool_result_message(msg) -> bool:
+	"""判断这条消息是否为回传给大模型的工具调用结果"""
+	return isinstance(msg, dict) and msg.get("role") == "tool"
+
+# L1: 如果message列表中的消息数量超出阈值，保留头部3条和尾部max_messages - 3条，裁剪中间消息
+def snip_compact(messages, max_messages = 50):
+	"""如果message列表中的消息数量超出阈值，保留头部3条和尾部max_messages - 3条，裁剪中间消息"""
+	if len(messages) < max_messages:
+		return messages
+	keep_head , keep_tail = 3, max_messages - 3 # 保留的头尾消息数量'
+	# 头部消息的结束标记和尾部消息的起始标记 (裁剪边界)
+	head_end, tail_start = keep_head,len(messages) - keep_tail
+	if head_end > 0 and _message_has_tool_use(messages[head_end-1]):
+		# 如果要裁剪的边界是LLM的工具调用请求，那么下一条消息是工具调用结果，必须保证两者成对存在，而不是从中裁剪
+		while head_end < max_messages and _is_tool_result_message(messages[head_end]):
+			head_end += 1
+
+	# 保证尾部裁剪边界也不会出现工具调用请求和工具调用结果被拆开
+	if (tail_start > 0 and tail_start < len(messages)
+		and _is_tool_result_message(messages[tail_start])
+		and _message_has_tool_use(messages[tail_start - 1])
+		):
+		tail_start -= 1
+	# 防御性判断：如果边界交叉，说明列表太短或全是连续工具调用，不进行裁剪
+	if head_end > tail_start:
+		return messages
+	
+	snipped = tail_start - head_end
+	return messages[:head_end] + [{"role": "user", "content": f"snipped {snipped} messages"}] + messages[tail_start:]
+
+def collect_tool_results(messages):
+	"""收集所有工具执行结果"""
+	tool_results = []
+	for msg in messages:
+		if isinstance(msg, dict) and msg.get("role") == "tool":
+			tool_results.append(msg)
+	return tool_results
+
+# L2: 对旧的工具调用结果进行占位压缩
+def micro_compact(messages):
+	"""对旧的工具调用结果进行占位压缩"""
+	tool_results = collect_tool_results(messages)
+	# 如果工具调用总次数还未达到阈值，直接返回
+	if len(tool_results) <= KEEP_RECENT:
+		return messages
+	# 只保留最近KEPP_RECENT个工具调用结果，其他的全部用占位消息进行压缩
+	for msg in tool_results[:-KEEP_RECENT]:
+		# Python 字典是引用传递，直接修改 msg["content"] 就会修改原 messages 列表里的数据
+		content = msg.get("content", "")
+		if isinstance(content, str) and len(content) > 120:
+			msg["content"] = "[Earlier tool result compacted. Re-run if needed.]"
+	
+	return messages
+
+# L3: 大输出落盘持久化
+# 将大输出写入文件中，只保留<persisted-output>标记和前2000字符的预览
+def persist_large_output(tool_call_id, output):
+	"""将超大输出写入本地磁盘，只保留预览"""
+	# 如果本次输出没用超过设定的阈值，直接返回
+	if len(output) <= PERSIST_THRESHOLD:
+		return output
+	
+	# 创建存放输出的文件夹（parents=True：如果目标目录的父级目录不存在，则递归创建所有中间目录， exist_ok=True：如果目标目录已经存在，不抛出异常，继续执行）
+	TOOL_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+	path = TOOL_RESULTS_DIR / f"{tool_call_id}.txt"
+	if not path.exists(): 
+		path.write_text(output)
+	return f"<persisted-output>\nFull output: {path}\nPreview:\n{output[:2000]}\n</persisted-output>"
+
+def tool_result_budget(messages, max_bytes = 2000):
+	"""控制最新一轮工具回执的总大小，字符数超过阈值则落盘"""
+	if not messages:
+		return messages
+	
+	# 1. 收集【最新一轮】的连续工具回执
+	# 从消息列表末尾开始向前遍历，遇到非 tool 消息（如 assistant 请求）即刻停止
+	recent_tool_msgs = []
+	for msg in reversed(messages):
+		if isinstance(msg, dict) and msg.get("role") == "tool":
+			recent_tool_msgs.append(msg)
+		else:
+			break
+		
+	# 定义一个辅助函数来计算这批消息的总字符数
+	def get_total_size(msgs):
+		return sum(len(str(msg.get("content", ""))) for msg in msgs)
+	
+	# 检查总大小是否超出阈值
+	total_size = get_total_size(recent_tool_msgs)
+	if total_size <= max_bytes:
+		return messages
+	
+	# 超标则按照content长度降序排序（优先压缩最长的内容）
+	ranked_content = sorted(recent_tool_msgs, key= lambda m: len(str(m.get("content", ""))), reverse=True)
+	for msg in ranked_content:
+		if total_size <= max_bytes:
+			break
+		content = str(msg.get("content", ""))
+		if len(content) <= PERSIST_THRESHOLD:
+			continue
+		# 获取工具调用id
+		tid = msg.get("tool_call_id", "unknown")
+		# 执行持久化
+		msg["content"] = persist_large_output(tid, content)
+		# 重新计算工具输出的大小
+		total_size = get_total_size(recent_tool_msgs)
+
+	return messages
+
+# L4: autoCompact: LLM全量摘要
+def write_transcript(messages):
+	"""将完整对话历史追加到json文件中"""
+	TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
+	path = TRANSCRIPT_DIR / f"transcript_{int(time.time())}.json"
+	with path.open("w", encoding="utf-8") as f:
+		for msg in messages:
+			f.write(json.dumps(msg, default=str, ensure_ascii=False) + "\n")
+	return path
+
+import json
+
+def summarize_history(messages):
+    """调用 LLM 对历史对话生成摘要"""
+    
+    # 优化：提取纯文本对话而非残缺 JSON，容错率更高，更省 Token
+    dialogue_lines = []
+    # 限制只取最近 50 条消息进行摘要，防止摘要本身超载
+    for m in messages[-50:]:
+        role = m.get("role", "unknown")
+        # 限制单条消息长度，防止某条长代码刷屏
+        content = str(m.get("content", ""))[:2000] 
+        dialogue_lines.append(f"{role}: {content}")
+        
+    conversation = "\n".join(dialogue_lines)
+    
+    # 提示词结构保持不变，很优秀
+    prompt = ("Summarize this coding-agent conversation so work can continue.\n"
+              "Preserve: 1. current goal, 2. key findings/decisions, 3. files read/changed, "
+              "4. remaining work, 5. user constraints.\nBe compact but concrete.\n\n" 
+              f"{conversation}")
+              
+    try:
+        response = client.chat.completions.create(
+            model=PRIMARY_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=8000
+        )
+        return response.choices[0].message.content.strip() or "(empty summary)"
+    except Exception as e:
+        print(f"\033[31m[Summary Failed: {e}]\033[0m")
+        return "(Summary generation failed due to API error.)"
+
+def compact_history(messages):
+    """只做一件事：生成摘要，返回纯净的新历史"""
+    if not messages: return []
+    write_transcript(messages)
+    summary = summarize_history(messages)
+    
+    return [{"role": "user", "content": f"[System Context: Conversation history has been compacted to save tokens.]\n\nSummary:\n{summary}"}]
+
+# 紧急情况：API 还是返回 prompt_too_long（413），上下文增长速度快于压缩触发速度时
+def reactive_compact(messages):
+	"""响应式上下文压缩：当API抛出 prompt_too_long 错误时触发, 调用LLM进行上下文摘要"""
+	transcript_path = write_transcript(messages)
+
+	# 找出列表尾部最近的五条消息
+	tail_start = max(0, len(messages) - 5)
+	# 边界保护：确保不会将模型的工具调用请求和工具执行结果切分开
+	if (tail_start > 0 and tail_start < len(messages)
+		and _is_tool_result_message(messages[tail_start])
+		and _message_has_tool_use(messages[tail_start - 1])):
+		tail_start -= 1
+
+	# 对前面的历史消息进行摘要
+	summary = summarize_history(messages[:tail_start])
+
+	# 将历史对话摘要与尾部的最新消息拼接在一起
+	return [{"role": "user", "content": f"[Reactive compact]\n\n{summary}"}, *messages[tail_start:]]
+
+
+# ================================================
+
+rounds_since_todo = 0
+MAX_REACTIVE_RETRIES = 1  # 响应式上下文压缩的最大重试次数
+
+def agent_loop(messages, context):
+	"""
+	主循环：
+	+----------+      +-------+      +---------+
+	|   User   | ---> |  LLM  | ---> |  Tool   |
+	|  prompt  |      |       |      | execute |
+	+----------+      +---+---+      +----+----+
+						  ^               |
+						  |   tool_result |
+						  +---------------+
+						  (loop continues)
+	将工具执行结果追加到message中，再次输入给LLM
+	"""
+	global rounds_since_todo
+	# 为当前轮对话注入相关记忆
+	memories_content = load_memories(messages)
+	# 找到最新一条消息
+	memory_turn = len(messages) - 1 if messages and isinstance(messages[-1].get("content"), str) else None
+	# 构建系统提示词
+	system = get_system_prompt(context)
+	state = RecoveryState()
+	max_tokens = DEFAULT_MAX_TOKENS
+	while (True):
+		# 在进行上下文压缩钱，保存当前消息列表的快照，以便后续的记忆提取
+		messages_snap_shot = [dict(m) for m in messages]
+		# L3: 大输出持久化 触发条件：最新一轮的工具调用结果（可能是连续消息）的字符数超过阈值
+		messages[:] = tool_result_budget(messages)
+		# L1: 压缩中间上下文 触发条件：消息列表 messages 中的消息数量超过阈值，保留头部3条尾部47条消息，裁剪中间消息（保证裁剪边界不会将工具调用与调用结果拆开）
+		messages[:] = snip_compact(messages)
+		# L2: 对旧的工具执行结果进行占位压缩 触发条件：只要消息列表中的工具调用结果超过阈值 KEEP_RECENT ，就只保留最新 KEEP_RECENT 其余的全部用占位消息替代
+		messages[:] = micro_compact(messages)
+		# L4: 消息总长度还是超过阈值，触发LLM摘要
+		if estimate_size(messages) > CONTEXT_LIMIT:
+			print("[auto compact]")
+			messages[:] = compact_history(messages)
+
+		# 增加Nag reminder，模型连续三轮没调用todo_write，自动注入一条提醒
+		if rounds_since_todo >= 3 and messages:
+			messages.append({
+				"role": "user",
+				"content": "<reminder>Update your todos.</reminder>"
+			})
+			rounds_since_todo = 0
+
+		try:
+			request_messages = messages.copy()
+			# 保证本轮注入的记忆不会留在历史消息列表中污染消息上下文
+			if memories_content and memory_turn is not None and memory_turn < len(messages):
+				request_messages[memory_turn] = {
+					**messages[memory_turn],
+					"content": memories_content + "\n\n" + messages[memory_turn]["content"]
+				}
+			# 无论前面有没有注入记忆，把 System 塞在最开头
+			request_messages.insert(0, {"role": "system", "content": system})
+			# 1. 调用LLM
+			response = with_retry(
+				lambda mt = max_tokens, mdl = state.current_model:
+				client.chat.completions.create(
+					model=mdl,
+					messages=request_messages,
+					tools=TOOLS,
+					max_tokens=mt
+				),
+				state=state
+			)
+		except Exception as e :
+			# 提示词超出限制 -> 响应式上下文压缩
+			if is_prompt_too_long_error(e):
+				if not state.has_attempted_reactive_compact: # 先尝试压缩
+					messages[:] = reactive_compact(messages)
+					state.has_attempted_reactive_compact = True
+					continue
+				# 已经尝试过压缩了，再次压缩无意义
+				print("  \033[31m[unrecoverable] still too long after compact\033[0m")
+				messages.append({"role": "assistant", "content": "[Error] Context too large, cannot continue."})
+				return
+			# 无法恢复的错误
+			name = type(e).__name__
+			print(f"  \033[31m[unrecoverable] {name}: {str(e)[:100]}\033[0m")
+			messages.append({"role": "assistant", "content": f"[Error] {name}: {str(e)[:200]}"})
+			return
+		
+		# 输出token达到限制
+		finish_reason = response.choices[0].finish_reason
+		if finish_reason == "length":
+			if not state.has_escalated: # 如果还没有启用升级的输出token限制，升级输出并重试
+				state.has_escalated = True
+				max_tokens = ESCALATED_MAX_TOKENS
+				print(f"  \033[33m[max_tokens] escalating"
+					f" {DEFAULT_MAX_TOKENS} -> {ESCALATED_MAX_TOKENS}\033[0m")
+				continue
+			# 已经启用了升级的输出限制，但依然碰到输出被截断的错误，只能保存已经输出的内容，让模型继续输出
+			truncated_message = response.choices[0].message.model_dump(exclude_none=True)
+			messages.append(truncated_message)
+			if state.truncated_recovery_count < MAX_RECOVERY_RETRIES: # 续写次数最大为3
+				messages.append({"role": "user", "content": CONTINUATION_PROMPT})
+				state.truncated_recovery_count += 1
+				print(f"  \033[33m[max_tokens] continuation"
+					  f" {state.truncated_recovery_count}/{MAX_RECOVERY_RETRIES}\033[0m")
+				continue
+			print("  \033[31m[max_tokens] recovery limit reached\033[0m")
+			return
+		
+		# 2. 获取模型的回复对象
+		response_msg = response.choices[0].message
+		# 将其清洗为纯净的字典
+		dict_response_msg = response_msg.model_dump(exclude_none=True)
+		# 3. 将模型回复追加到请求中
+		messages.append(dict_response_msg)
+
+		# 4. 终止信号检查：如果不是要求调用工具，说明任务完成，退出循环
+		if (response.choices[0].finish_reason != "tool_calls"):
+			force = trigger_hooks("Stop", messages)
+			if force:
+				messages.append({"role": "user", "content": force})
+				continue
+			# 使用保存的快照提取记忆
+			extract_memories(messages_snap_shot)
+			# 如果记忆文件超过阈值合并重复和过时的项
+			consolidate_memories()
+			return
+
+		rounds_since_todo +=1
+		# 5. 模型要求调用工具
+		for tool_call in response_msg.tool_calls:
+			# LLM 要求调用 compact 时，触发 compact_history
+			if tool_call.function.name == "compact":
+				messages[:] = compact_history(messages)
+				messages.append({"role": "user", "content": "Compacted. Conversation history has been summarized."})
+				break # 结束这轮调用，根据压缩后的上下文重新开始
+
+			# 工具执行前的Hook
+			blocked_reason = trigger_hooks("PreToolUse", tool_call)
+			if blocked_reason:
+				messages.append({
+					"role": "tool",
+					"tool_call_id": tool_call.id,
+					"content": blocked_reason
+				})
+				continue # 被屏蔽，跳过工具执行
+			# 1) 解析参数
+			args = json.loads(tool_call.function.arguments)
+			# 2) 从分发表中获取要调用的工具函数
+			handler = TOOLHANDLERS.get(tool_call.function.name)
+
+			# 3) 执行工具
+			if handler:
+				output = handler(**args)
+				# 工具执行后Hook
+				trigger_hooks("PostToolUse", tool_call, output)
+				print(str(output)[:200]) # 输出部分内容
+				if tool_call.function.name == "todo_write":
+					rounds_since_todo = 0
+
+			else:
+				# 防御机制：大模型有可能幻觉出一个不存在的工具，我们要把它接住
+				output = f"Error: Unknown tool \"{tool_call.function.name}\""
+				print(f"\033[31m> 未知工具: {tool_call.function.name}\033[0m")
+
+			# 将工具的执行结果添加到请求中 (无论成功还是未知工具，都必须回传)
+			messages.append({
+				"role": "tool",
+				"tool_call_id": tool_call.id,
+				"content": str(output)
+			})
+		# 每轮从新评估上下文状态
+		context = update_context(context, messages)
+		system = get_system_prompt(context)
+		# 循环继续，deepseek 就能看到工具调用的输出了
+
+if __name__ == "__main__":
+	print("Agent Start!")
+	print("输入问题，回车发送。输入 q 退出。\n")
+	context = update_context({},[])
+	history = []
+	while True:
+		try:
+			query = input("\033[36m Agent (input) >> \033[0m")
+			trigger_hooks("UserPromptSubmit", query) # 进入LLM之前，触发hook
+		except (EOFError, KeyboardInterrupt):
+			break
+		if query.strip().lower() in ("q", "exit", ""): # 退出agent
+			break
+		
+		# 1. 将用户的提问加入历史
+		history.append({"role": "user", "content": query})
+
+		# 2. 启动核心循环
+		agent_loop(history, context)
+		context = update_context(context, history)
+
+		# 3. 打印最终的文本回复
+		final_message = history[-1]
+		if final_message.get("content"):
+			print(final_message.get("content"))
+			
+		print()
+
+	print("Bye!")
