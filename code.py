@@ -258,12 +258,50 @@ def cron_scheduler_loop():
 				except Exception as e:
 					print(f"\033[31m> [cron error] {job.id}: {e}\033[0m")
 
+def consume_cron_queue() -> list[CronJob]:
+	"""处理到时间的定时任务，将所有任务一次性全部取出"""
+	with cron_lock:
+		fired = list(cron_queue)	# 取出全部任务
+		cron_queue.clear()	# 清空队列
+	return fired
 
-
-
+def has_cron_queue() -> bool:
+	"""判断 cron_queue 队列中是否有等待被处理的任务"""
+	with cron_lock:
+		return bool(cron_queue)
 	
+# agent启动时就加载持久化的定时任务，并启动调度线程
+load_durable_jobs()
+threading.Thread(target=cron_scheduler_loop, daemon=True).start()
+print("\033[35m> [cron] scheduler thread started.\033[0m")
 
+# ------- Cron Tools ---------
 
+def run_schedule_cron(cron: str, prompt: str,
+					  recurring: bool = True, durable: bool = True) -> str:
+	"""注册一个新的定时任务，并返回错误或注册成功的 CronJob"""
+	result = schedule_job(cron, prompt, recurring, durable)
+	if isinstance(result, str):
+		return f"Error: {result}"
+	return f"Scheduled {result.id}: '{cron}' -> {prompt}"
+
+def run_list_crons() -> str:
+	with cron_lock:
+		jobs = list(scheduled_jobs.values()) # 取出所有的定时任务
+	if not jobs :
+		return "No cron jobs. Use schedule_cron to add."
+	lines = []
+	for j in jobs:
+		tag = "recurring" if j.recurring else "one-shot"
+		dur = "durable" if j.duarable else "session"
+		lines.append(
+			f"{j.id}: '{j.cron}' -> {j.prompt[:40]}"
+			f"[{tag}, {dur}]"
+		)
+	return "\n".join(lines)
+
+def run_cancel_cron(job_id: str) -> str:
+	return cancel_job(job_id)
 
 
 # --------- 持久化任务系统 ---------------
@@ -294,7 +332,7 @@ def check_cycle(target_task_id: str, proposed_blockedBy: list[str]) -> bool:
     visited = set()  # 已经彻底遍历过且确认无环的节点
 
     def dfs(current_id: str) -> bool:
-        # 🚨 核心拦截：如果顺着依赖链往上找，又找到了我们要修改的目标任务，说明成环了！
+        # 如果顺着依赖链往上找，又找到了我们要修改的目标任务，说明成环了！
         if current_id == target_task_id:
             return True
         # 如果遇到了当前路径上正在访问的节点，说明别的支线也存在环（防御性编程）
@@ -1521,6 +1559,41 @@ BASE_TOOLS = [
 			}
 		}
 	},
+	{
+		"type": "function",
+		"function": {
+			"name": "schedule_cron",
+			"description": "Schedule a cron job. cron is 5-field: min hour dom month dow.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"cron": {
+						"type": "string",
+						"description": "5-field cron expression."
+					},
+					"prompt": {
+						"type": "string",
+						"description": "Message to inject when fired."
+					},
+					"recurring": {
+						"type": "boolean",
+						"description": "True=recurring, False=one-shot."
+					},
+					"durable": {
+						"type": "boolean",
+						"description": "True=persist to disk."
+					}
+				},
+				"required": ["cron", "prompt"]
+			}
+		}
+	},
+	{
+		"type": "function",
+		"function": {
+			"name": "list_crons"
+		}
+	}
 
 ]
 

@@ -1,1 +1,7 @@
 .env
+.memory/*
+.task/*
+.task_output/*
+.transcirpts/*
+.vscode
+__pycache__
