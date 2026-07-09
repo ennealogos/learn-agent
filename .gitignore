@@ -5,3 +5,4 @@
 .transcirpts/*
 .vscode
 __pycache__
+reference/*
