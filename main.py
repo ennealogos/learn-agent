@@ -17,6 +17,8 @@ from agent.background import (
     has_pending_background, collect_background_results
 )
 from agent.teammates import active_teammates
+from agent.terminal import safe_print, prompt_active
+from agent.protocol import consume_lead_inbox
 
 def queue_processor_loop():
     """当 Agent 空闲时，自动执行已触发的 Cron 定时任务。
@@ -53,12 +55,15 @@ if __name__ == "__main__":
 
     # 收集用户输入
     def input_reader():
+        global prompt_active
         while True:
             try:
+                prompt_active = True
                 query = input("\033[36m Agent (input) >> \033[0m")
-                
+                prompt_active = False
             except (EOFError, KeyboardInterrupt):
-                events.put("quit", None)
+                prompt_active = False
+                events.put(("quit", None))
                 return
             events.put(("user", query))
 
@@ -87,7 +92,9 @@ if __name__ == "__main__":
 
     while True:
         kind, payload = events.get()
-        if kind in ("q", "exit", "quit"):  
+        if kind in ("q", "exit", "quit"): 
+            while not events.empty():
+                events.get_nowait() # 退出时清空事件队列，防止退出被打断
             break
         if kind == "user":
             if payload.strip().lower() in ("q", "exit", "quit", ""): # 退出 agent
@@ -97,7 +104,7 @@ if __name__ == "__main__":
         else: # "wake"：队友线程发来消息或后台线程已经完成
             parts = []
             if payload == "inbox":
-                inbox = BUS.read_inbox("lead")
+                inbox = consume_lead_inbox(route_protocol=True)
                 if inbox:
                     parts.append("[Inbox]\n" + "\n".join(
                         f"From {m['from']} : {m['content'[:200]]}" for m in inbox

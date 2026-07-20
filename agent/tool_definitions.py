@@ -420,6 +420,144 @@ TASK_TOOLS = [
                 "required": ["name"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "request_shutdown",
+            "description": "Request a teammate to shut down gracefully.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "teammate": {
+                        "type": "string",
+                        "description": "Name of teammate to request shutdown."
+                    }
+                },
+                "required": ["teammate"]
+            }
+        }
+    },
+        {
+        "type": "function",
+        "function": {
+            "name": "request_plan",
+            "description": "Ask a teammate to submit a plan for review.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "teammate": {
+                        "type": "string",
+                        "description": "Name of teamate."
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "The task need to plan."
+                    }
+                },
+                "required": ["teammate", "task"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "review_plan",
+            "description": "Approve or reject a submitted plan by request_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "request_id": {
+                        "type": "string",
+                        "description": "The id of the plan request."
+                    },
+                    "approve": {
+                        "type": "boolean",
+                        "description": "Approve or Reject."
+                    },
+                    "feedback": {
+                        "type": "string",
+                        "description": "feedback for the plan."
+                    }
+                },
+                "required": ["request_id", "approve"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_worktree",
+            "description": "Create an isolated git worktree with its own branch.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Name for the worktree."
+                    },
+                    "task_id": {
+                        "type": "string",
+                        "description": "The id of task to bind to worktree."
+                    },
+                },
+                "required": ["name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remove_worktree",
+            "description": "Remove a worktree. Refuses if uncommitted changes unless discard_changes=true.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Name for the worktree."
+                    },
+                    "discard_changes": {
+                        "type": "boolean",
+                        "description": "Discard the uncommitted changes if True."
+                    },
+                },
+                "required": ["name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "keep_worktree",
+            "description": "Keep a worktree for manual review.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Name for the worktree."
+                    },
+                },
+                "required": ["name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "connect_mcp",
+            "description": "Connect to an MCP server (docs, deploy) and discover its tools.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string", 
+                        "description": "Server name (e.g. 'docs', 'deploy')."}
+                },
+                "required": ["name"]
+            }
+        }
     }
 ]
 

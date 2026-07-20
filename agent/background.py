@@ -49,7 +49,10 @@ def start_background_task(tool_call) -> str:
     cmd = args.get("command", name)
 
     def worker():
-        """后台工作线程：执行工具并更新结果。"""
+        """后台工作线程：执行工具并更新结果。
+        注意：后台任务目前仅支持 bash 命令（should_run_background 限制），
+        MCP 工具不会进入后台执行路径，因此使用默认 TOOLHANDLERS 是安全的。
+        """
         result = execute_tool(tool_call)
         with background_lock:
             background_tasks[bg_id]["status"] = "completed"

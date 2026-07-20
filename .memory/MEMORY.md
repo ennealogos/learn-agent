@@ -1,2 +1,4 @@
+- [deploy-mcp-server](deploy-mcp-server.md) - Availability of deploy MCP server with trigger and status tools
+- [docs-mcp-server](docs-mcp-server.md) - Availability of docs MCP server with search_docs and get_version tools
 - [indent-preference-tabs](indent-preference-tabs.md) - User prefers using tabs for indentation in code
 - [use-run-background-task-function](use-run-background-task-function.md) - User feedback on using run_background_task for background commands

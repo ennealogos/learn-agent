@@ -92,3 +92,6 @@ agent_lock = threading.Lock()
 MAILBOX_DIR = WORKDIR / ".mailboxes"
 MAILBOX_DIR.mkdir(exist_ok=True)
 
+# ---------- 工作树 ----------
+WORKTREES_DIR = WORKDIR / ".worktree"
+WORKTREES_DIR.mkdir(exist_ok=True)

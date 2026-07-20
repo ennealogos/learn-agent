@@ -5,6 +5,7 @@ Hook 系统与权限检查：拒绝列表 → 规则匹配 → 用户审批。
 import json
 
 from .config import WORKDIR
+from .terminal import safe_print
 
 
 # ---------- Hook 注册表 ----------
@@ -91,7 +92,7 @@ def permission_hook(tool_call) -> str | None:
     if tool_call.function.name == "bash":
         reason = check_deny_list(args.get("command", ""))
         if reason:
-            print(f"\n ⛔️ {reason}")
+            safe_print(f"\n ⛔️ {reason}")
             return reason
 
     # 规则匹配 → 用户审批
@@ -108,7 +109,7 @@ def permission_hook(tool_call) -> str | None:
 # ---------- 默认 Hook 回调 ----------
 def context_inject_hook(query: str) -> str | None:
     """UserPromptSubmit：打印工作目录日志。"""
-    print(f"\033[90m> [HOOK] UserPromptSubmit: working in {WORKDIR}\033[0m")
+    safe_print(f"\033[90m> [HOOK] UserPromptSubmit: working in {WORKDIR}\033[0m")
     return None
 
 
@@ -117,24 +118,24 @@ def log_hook(tool_call):
     args = json.loads(tool_call.function.arguments)
     name = tool_call.function.name
     if name == "bash":
-        print(f"\033[33m> bash$ {args.get('command')}\033[0m")
+        safe_print(f"\033[33m> bash$ {args.get('command')}\033[0m")
     elif name == "read_file":
         limit_info = f" (limit={args.get('limit')})" if args.get("limit") else ""
-        print(f"\033[33m> read_file: {args.get('path')}{limit_info}\033[0m")
+        safe_print(f"\033[33m> read_file: {args.get('path')}{limit_info}\033[0m")
     elif name == "write_file":
-        print(f"\033[33m> write_file: {args.get('path')}\033[0m")
+        safe_print(f"\033[33m> write_file: {args.get('path')}\033[0m")
     elif name == "edit_file":
-        print(f"\033[33m> edit_file: {args.get('path')}\033[0m")
+        safe_print(f"\033[33m> edit_file: {args.get('path')}\033[0m")
     elif name == "glob":
-        print(f"\033[33m> glob: {args.get('pattern')}\033[0m")
+        safe_print(f"\033[33m> glob: {args.get('pattern')}\033[0m")
     else:
-        print(f"\033[33m> {name}({args})\033[0m")
+        safe_print(f"\033[33m> {name}({args})\033[0m")
 
 
 def large_output_hook(tool_call, output):
     """PostToolUse：大输出告警。"""
     if len(str(output)) > 100000:
-        print(f"[HOOK] ⚠️ Large output from {tool_call.function.name}.")
+        safe_print(f"[HOOK] ⚠️ Large output from {tool_call.function.name}.")
 
 
 def summary_hook(messages: list) -> str | None:
@@ -142,7 +143,7 @@ def summary_hook(messages: list) -> str | None:
     # 直接统计 messages 列表中，类型是字典且 role 为 tool 的元素个数
     tool_count = sum(1 for m in messages
                      if isinstance(m, dict) and m.get("role") == "tool")
-    print(f"\033[90m> [HOOK] Stop: session used {tool_count} tool calls\033[0m")
+    safe_print(f"\033[90m> [HOOK] Stop: session used {tool_count} tool calls\033[0m")
     return None  # return None = allow stop, return string = force continuation
 
 

@@ -19,7 +19,7 @@ class Task:
     status: str           # pending | in_progress | completed
     owner: str | None     # agent name（用于多 agent 场景）
     blockedBy: list[str]  # 前置任务列表（本任务被列表中的任务阻塞，只有列表中的任务都完成了，本任务才可以开始）
-
+    worktree: str | None = None # 绑定工作目录
 
 # ---------- 内部辅助 ----------
 def _task_path(task_id: str):
@@ -145,11 +145,17 @@ def claim_task(task_id: str, owner: str = "agent") -> str:
     task = load_task(task_id)
     if task.status != "pending":
         return f"Task: {task_id} is {task.status}, can't claim!"
+    if task.owner:
+        return f"Task {task_id} already owned by {task.owner}"
     if not can_start(task_id):
         # 依赖任务不存在或未完成
         deps = [d for d in task.blockedBy
                 if not _task_path(d).exists() or load_task(d).status != "completed"]
-        return f"Blocked by: {deps}"
+        missing = [d for d in task.blockedBy if not _task_path(d).exists()] 
+        parts = []
+        if deps: parts.append(f"blocked by: {deps}")
+        if missing: parts.append(f"missing deps: {missing}")
+        return "Cannot start - " + ",".join(parts)
 
     task.owner = owner
     task.status = "in_progress"
@@ -179,6 +185,17 @@ def complete_task(task_id: str) -> str:
         msg += f"\nUnblocked: {','.join(unblocked)}"
         print(f"\033[33m> [unblocked] {', '.join(unblocked)}\033[0m")
     return msg
+
+def scan_unclaimed_tasks() -> list[dict]:
+    """查找状态为 pending ，依赖任务全部完成并且未被认领的任务"""
+    unclaimed = []
+    for f in sorted(TASKS_DIR.glob("task_*.json")):
+        task = json.loads(f.read_text())
+        if (task.get("status") == "pending"
+                and not task.get("owner")
+                and can_start(task["id"])):
+            unclaimed.append(task)
+    return unclaimed
 
 
 # ---------- LLM 工具包装（供 Tool Handler 分发调用） ----------

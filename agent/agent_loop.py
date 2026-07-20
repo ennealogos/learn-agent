@@ -22,12 +22,21 @@ from .background import (
     collect_background_results, background_tasks
 )
 from .recovery import RecoveryState, with_retry, is_prompt_too_long_error
-from .tool_definitions import TOOLS, SUB_TOOLS, TASK_TOOLS
+from .tool_definitions import TOOLS, SUB_TOOLS
 from .tool_handlers import TOOLHANDLERS, SUB_TOOLHANDLERS, execute_tool
 from .teammates import (
     run_spawn_teammate, run_check_inbox, run_send_message
 )
-
+from .protocol import(
+    run_request_plan, run_request_shutdown, run_review_plan
+)
+from .worktree import (
+    run_create_worktree, run_keep_worktree, run_remove_worktree
+)
+from .mcp import (
+    run_connect_mcp, assemble_tool_pool
+)
+from .terminal import safe_print
 
 # ---------- 子代理系统提示词 ----------
 SUB_SYSTEM = (
@@ -43,6 +52,8 @@ MAX_REACTIVE_RETRIES = 1
 # 当前会话状态
 session_history: list = []
 session_context: dict = {}
+# 最新的工具 handlers（含 MCP），供 init_session_context 和 run_agent_turn_locked 使用
+_current_handlers: dict = dict(TOOLHANDLERS)
 
 
 # ======================================================
@@ -51,7 +62,7 @@ session_context: dict = {}
 
 def spawn_subagent(description: str, **kwargs) -> str:
     """启动子代理处理复杂子任务。子代理拥有干净的上下文，专注分配的任务。"""
-    print(f"\n\033[35m> [Sub-agent spawned]\033[0m")
+    safe_print(f"\n\033[35m> [Sub-agent spawned]\033[0m")
     # 定义一个干净的上下文，让子代理专注分配到的任务
     messages = [
         {"role": "system", "content": SUB_SYSTEM},
@@ -96,11 +107,11 @@ def spawn_subagent(description: str, **kwargs) -> str:
                 output = handler(**args)
                 # 工具执行后 Hook
                 trigger_hooks("PostToolUse", tool_call, output)
-                print(f"\033[90m> [sub-agent] {tool_call.function.name}: {str(output)[:100]}\033[0m")
+                safe_print(f"\033[90m> [sub-agent] {tool_call.function.name}: {str(output)[:100]}\033[0m")
             else:
                 # 防御机制：大模型有可能幻觉出一个不存在的工具，我们要把它接住
                 output = f"[sub-agent] Error: Unknown tool \"{tool_call.function.name}\""
-                print(f"\033[31m> [sub-agent] 未知工具: {tool_call.function.name}\033[0m")
+                safe_print(f"\033[31m> [sub-agent] 未知工具: {tool_call.function.name}\033[0m")
 
             # 将工具的执行结果添加到请求中（无论成功还是未知工具，都必须回传）
             messages.append({
@@ -109,7 +120,7 @@ def spawn_subagent(description: str, **kwargs) -> str:
                 "content": str(output)
             })
 
-    print(f"\033[35m> [Sub-agent done]\033[0m")
+    safe_print(f"\033[35m> [Sub-agent done]\033[0m")
     # 返回总结
     return response_msg.content or "Sub-agent finished without final text."
 
@@ -119,6 +130,14 @@ TOOLHANDLERS["task"] = spawn_subagent
 TOOLHANDLERS["spawn_teammate"] = run_spawn_teammate
 TOOLHANDLERS["send_message"] = run_send_message
 TOOLHANDLERS["check_inbox"] = run_check_inbox
+TOOLHANDLERS["request_shutdown"] = run_request_shutdown
+TOOLHANDLERS["request_plan"] = run_request_plan
+TOOLHANDLERS["review_plan"] = run_review_plan
+TOOLHANDLERS["create_worktree"] = run_create_worktree
+TOOLHANDLERS["keep_worktree"] = run_keep_worktree
+TOOLHANDLERS["remove_worktree"] = run_remove_worktree
+TOOLHANDLERS["connect_mcp"] = run_connect_mcp
+
 
 
 # ======================================================
@@ -130,13 +149,15 @@ def agent_loop(messages: list, context: dict) -> dict:
     每一轮循环包含：上下文压缩（L1-L4）、定时任务注入、LLM 调用、
     输出截断恢复、工具执行与 Hook 触发、后台任务管理。
     """
-    global rounds_since_todo
+    global rounds_since_todo, _current_handlers
 
     # 为当前轮对话注入相关记忆
     memories_content = load_memories(messages)
     # 找到最新一条消息（用于记忆注入位置）
     memory_turn = len(messages) - 1 if messages and isinstance(messages[-1].get("content"), str) else None
-
+    # 动态组装工具池：基础工具 + mcp 工具
+    tools, handlers = assemble_tool_pool(TOOLS, TOOLHANDLERS)
+    _current_handlers = handlers
     # 构建系统提示词
     system = get_system_prompt(context)
     state = RecoveryState()
@@ -155,7 +176,7 @@ def agent_loop(messages: list, context: dict) -> dict:
         messages[:] = micro_compact(messages)
         # L4: 消息总长度仍超阈值，触发 LLM 摘要
         if estimate_size(messages) > CONTEXT_LIMIT:
-            print("[auto compact]")
+            safe_print("[auto compact]")
             messages[:] = compact_history(messages)
 
         # Nag 提醒：模型连续三轮没调用 todo_write，自动注入一条提醒
@@ -170,7 +191,7 @@ def agent_loop(messages: list, context: dict) -> dict:
         fired = consume_cron_queue()
         for job in fired:
             messages.append({"role": "user", "content": f"[Scheduled] {job.prompt}"})
-            print(f"\033[35m> [inject cron] {job.prompt[:50]}\033[0m")
+            safe_print(f"\033[35m> [inject cron] {job.prompt[:50]}\033[0m")
 
         try:
             # 构建请求消息列表（深拷贝避免污染原始列表）
@@ -190,7 +211,7 @@ def agent_loop(messages: list, context: dict) -> dict:
                 client.chat.completions.create(
                     model=mdl,
                     messages=request_messages,
-                    tools=TOOLS,
+                    tools=tools,
                     max_tokens=mt
                 ),
                 state=state
@@ -220,7 +241,7 @@ def agent_loop(messages: list, context: dict) -> dict:
             if not state.has_escalated:
                 state.has_escalated = True
                 max_tokens = ESCALATED_MAX_TOKENS
-                print(f"\033[33m> [max_tokens] escalating "
+                safe_print(f"\033[33m> [max_tokens] escalating "
                       f"{DEFAULT_MAX_TOKENS} -> {ESCALATED_MAX_TOKENS}\033[0m")
                 continue
 
@@ -230,7 +251,7 @@ def agent_loop(messages: list, context: dict) -> dict:
             if state.truncated_recovery_count < MAX_RECOVERY_RETRIES:
                 messages.append({"role": "user", "content": CONTINUATION_PROMPT})
                 state.truncated_recovery_count += 1
-                print(f"\033[33m> [max_tokens] continuation "
+                safe_print(f"\033[33m> [max_tokens] continuation "
                       f"{state.truncated_recovery_count}/{MAX_RECOVERY_RETRIES}\033[0m")
                 continue
             print("\033[31m> [max_tokens] recovery limit reached\033[0m")
@@ -251,7 +272,7 @@ def agent_loop(messages: list, context: dict) -> dict:
 
             # 检查是否有还在跑的后台任务
             if background_tasks:
-                print("\033[36m> [Agent Waiting] 存在运行中的后台任务，等待中...\033[0m")
+                safe_print("\033[36m> [Agent Waiting] 存在运行中的后台任务，等待中...\033[0m")
                 time.sleep(3)  # 轮询间隔，避免疯狂空转吃满 CPU
                 # 尝试收集结果
                 bg_notifications = collect_background_results()
@@ -310,7 +331,7 @@ def agent_loop(messages: list, context: dict) -> dict:
                                f"Result will be available when complete."
                 })
             else:
-                output = execute_tool(tool_call)
+                output = execute_tool(tool_call, handlers)
                 # 工具执行后 Hook
                 trigger_hooks("PostToolUse", tool_call, output)
                 print(str(output)[:200])  # 输出部分结果到终端
@@ -323,6 +344,9 @@ def agent_loop(messages: list, context: dict) -> dict:
                     "tool_call_id": tool_call.id,
                     "content": str(output)
                 })
+            if tool_call.function.name == "connect_mcp":
+                tools, handlers = assemble_tool_pool(TOOLS, TOOLHANDLERS)
+                _current_handlers = handlers
 
         # 每轮查看后台任务是否完成
         bg_notifications = collect_background_results()
@@ -333,7 +357,7 @@ def agent_loop(messages: list, context: dict) -> dict:
             })
 
         # 每轮重新评估上下文状态
-        context = update_context(context, messages, list(TOOLHANDLERS.keys()))
+        context = update_context(context, messages, list(handlers.keys()))
         system = get_system_prompt(context)
         # 循环继续，LLM 就能看到工具调用的输出了
 
@@ -363,7 +387,7 @@ def run_agent_turn_locked():
     global session_context
     assert agent_lock.locked(), "agent_lock must be held!"
     session_context = agent_loop(session_history, session_context)
-    session_context = update_context(session_context, session_history, list(TOOLHANDLERS.keys()))
+    session_context = update_context(session_context, session_history, list(_current_handlers.keys()))
     print_latest_assistant_text(session_history)
     print()
 
@@ -371,5 +395,5 @@ def run_agent_turn_locked():
 def init_session_context():
     """初始化会话上下文。"""
     global session_context
-    session_context = update_context({}, [], list(TOOLHANDLERS.keys()))
+    session_context = update_context({}, [], list(_current_handlers.keys()))
 

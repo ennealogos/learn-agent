@@ -10,6 +10,7 @@ from dataclasses import dataclass, asdict
 from datetime import datetime
 
 from .config import DURABLE_PATH
+from .terminal import safe_print
 
 # ======================================================
 # Cron 表达式说明（五段式）：
@@ -160,12 +161,12 @@ def load_durable_jobs():
             job = CronJob(**j)
             err = validate_cron(job.cron)
             if err:
-                print(f"\033[31m> [cron] skipping invalid job {job.id}: {err}\033[0m")
+                safe_print(f"\033[31m> [cron] skipping invalid job {job.id}: {err}\033[0m")
                 continue
             scheduled_jobs[job.id] = job
         valid = [j for j in jobs if j["id"] in scheduled_jobs]
         if valid:
-            print(f"\033[35m> [cron] loaded {len(valid)} durable job(s)\033[0m")
+            safe_print(f"\033[35m> [cron] loaded {len(valid)} durable job(s)\033[0m")
     except Exception:
         pass
 
@@ -188,7 +189,7 @@ def schedule_job(cron: str, prompt: str, recurring: bool = True,
         scheduled_jobs[job.id] = job
     if durable:
         save_durable_jobs()
-    print(f"\033[35m> [cron register] {job.id} '{cron}' → {prompt[:40]}\033[0m")
+    safe_print(f"\033[35m> [cron register] {job.id} '{cron}' → {prompt[:40]}\033[0m")
     return job
 
 
@@ -200,7 +201,7 @@ def cancel_job(job_id: str) -> str:
         return f"Job {job_id} not found"
     if job.duarable:
         save_durable_jobs()
-    print(f"\033[31m> [cron cancel] {job_id}\033[0m")
+    safe_print(f"\033[31m> [cron cancel] {job_id}\033[0m")
     return f"Cancelled {job_id}"
 
 
@@ -218,7 +219,7 @@ def cron_scheduler_loop():
                         if _last_fired.get(job.id) != minute_marker:
                             cron_queue.append(job)
                             _last_fired[job.id] = minute_marker
-                            print(f"\033[35m> [cron fire] {job.id} → "
+                            safe_print(f"\033[35m> [cron fire] {job.id} → "
                                   f"{job.prompt[:40]}\033[0m")
                             if not job.recurring:
                                 scheduled_jobs.pop(job.id, None)
@@ -245,7 +246,7 @@ def has_cron_queue() -> bool:
 # ---------- 启动时初始化 ----------
 load_durable_jobs()
 threading.Thread(target=cron_scheduler_loop, daemon=True).start()
-print("\033[35m> [cron] scheduler thread started.\033[0m")
+safe_print("\033[35m> [cron] scheduler thread started.\033[0m")
 
 
 # ---------- Cron 工具包装（供 LLM 调用） ----------

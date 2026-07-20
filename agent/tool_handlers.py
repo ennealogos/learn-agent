@@ -22,17 +22,18 @@ from .skills import load_skill
 #   核心工具实现
 # ======================================================
 
-def safe_path(p: str) -> Path:
-    """安全路径解析：将工作目录路径与输入路径智能地拼接，确保目标路径在工作目录内。"""
-    path = (WORKDIR / p).resolve()           # 将拼接的路径解析为绝对路径
+def safe_path(p: str, cwd: Path = None) -> Path:
+    """安全路径解析：将指定工作目录路径（若存在）与输入路径智能地拼接，确保目标路径在工作目录内。"""
+    base = cwd or WORKDIR
+    path = (base / p).resolve()           # 将拼接的路径解析为绝对路径
     try:
-        path.relative_to(WORKDIR)            # 如果计算出来的目标路径不在工作目录下，直接抛出异常
+        path.relative_to(base)            # 如果计算出来的目标路径不在工作目录下，直接抛出异常
     except ValueError:
         raise ValueError(f"Path escape workspace: {p}")
     return path
 
 
-def run_bash(command: str, **kwargs) -> str:
+def run_bash(command: str, cwd: Path = None, **kwargs) -> str:
     """执行 Shell 命令。
     kwargs 里面可能包含 {"run_in_background": True}，不用管它，直接执行原有逻辑。
     """
@@ -44,7 +45,7 @@ def run_bash(command: str, **kwargs) -> str:
         result = subprocess.run(
             command,                          # 要执行的命令
             shell=True,                       # 传递给 shell 执行
-            cwd=os.getcwd(),                  # 工作目录固定在当前工作目录执行
+            cwd=cwd or WORKDIR,               # 工作目录固定在当前工作目录执行
             capture_output=True,              # 捕获输出，而不是输出到终端
             text=True,                        # 将输出自动解码为字符串
             timeout=120                       # 防止卡死（120 秒超时）
@@ -57,11 +58,11 @@ def run_bash(command: str, **kwargs) -> str:
         return f"ERROR: {e}"
 
 
-def run_read(path: str, offset: int = 0, limit: int | None = None) -> str:
+def run_read(path: str, offset: int = 0, limit: int | None = None, cwd: Path = None) -> str:
     """读取文件内容。offset: 起始行偏移，limit: 读取行数（可选）。"""
     try:
         # 读取安全路径指示的文件，并将其按换行符切分组成列表
-        lines = safe_path(path).read_text().splitlines()
+        lines = safe_path(path, cwd).read_text().splitlines()
         total_lines = len(lines)
 
         # 处理 offset：跳过前 N 行
@@ -80,10 +81,10 @@ def run_read(path: str, offset: int = 0, limit: int | None = None) -> str:
         return f"ERROR: {e}"
 
 
-def run_write(path: str, content: str) -> str:
+def run_write(path: str, content: str, cwd: Path = None) -> str:
     """写入文件内容。父目录不存在时自动创建。"""
     try:
-        file_path = safe_path(path)
+        file_path = safe_path(path, cwd)
         file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_text(content)
         return f"Write {len(content)} bytes to {path}."
@@ -134,11 +135,14 @@ def run_todo_write(todos: list) -> str:
 #   工具分发：根据 tool_call 对象找到对应的处理函数并执行
 # ======================================================
 
-def execute_tool(tool_call) -> str:
-    """执行工具并返回结果。从 TOOLHANDLERS 映射表中查找处理函数。"""
+def execute_tool(tool_call, toolhandlers=None) -> str:
+    """执行工具并返回结果。从 TOOLHANDLERS 映射表中查找处理函数。
+    toolhandlers 可选，不传则使用模块级 TOOLHANDLERS（兼容 background 等旧调用方）。
+    """
     name = tool_call.function.name
     args = json.loads(tool_call.function.arguments)
-    handler = TOOLHANDLERS.get(name)
+    handlers = toolhandlers if toolhandlers is not None else TOOLHANDLERS
+    handler = handlers.get(name)
     if handler:
         return handler(**args)
     print(f"Unknown tool: {name}")

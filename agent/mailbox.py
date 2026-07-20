@@ -19,8 +19,9 @@ class MessageBus:
             "content": content,
             "type": msg_type,
             "ts": time.time(),
-            "metadata": metadata
         }
+        if metadata:
+            msg["metadata"] = metadata
         inbox = MAILBOX_DIR / f"{to_agent}.jsonl" # 接收 agent 的邮箱地址
         # 写入邮箱
         with open(inbox, "a") as f:
