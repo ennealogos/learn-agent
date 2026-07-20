@@ -1,8 +1,14 @@
 .env
 .memory/*
 .task/*
-.task_output/*
-.transcirpts/*
+.task_outputs/*
+.transcripts/*
+.mailboxes/*
+.worktree/*
+.scheduled_tasks.json
+.DS_Store
 .vscode
 __pycache__
 reference/*
+api/*
+login.*
