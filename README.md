@@ -23,28 +23,33 @@
 
 ```
 AIAgent/
-├── main.py                  # CLI 入口
-├── agent/                   # 核心包
-│   ├── config.py            # 配置常量、环境变量、API 客户端
-│   ├── cron.py              # Cron 定时调度系统
-│   ├── tasks.py             # 任务管理（Task CRUD、依赖图、状态机）
-│   ├── memory.py            # 记忆系统（文件读写、索引、检索、合并）
-│   ├── skills.py            # Skill 扫描与注册表
-│   ├── tool_handlers.py     # 工具处理函数与分发映射
-│   ├── tool_definitions.py  # 工具 JSON Schema 定义
-│   ├── compression.py       # 四级上下文压缩管线
-│   ├── background.py        # 后台任务管理
-│   ├── recovery.py          # 错误恢复与重试逻辑
-│   ├── hooks.py             # Hook 系统与权限检查
-│   ├── prompts.py           # 系统提示词组装与缓存
-│   ├── agent_loop.py        # 主循环与子代理
-│   ├── mailbox.py           # MessageBus 消息总线
-│   ├── protocol.py          # 协议系统（请求-响应状态机）
-│   ├── teammates.py         # 队友生成、生命周期、自主认领
-│   ├── worktree.py          # Git Worktree 隔离
-│   ├── mcp.py               # MCP 客户端与工具池组装
-│   └── terminal.py          # 终端安全输出（防提示符重叠）
-└── skills/                  # 技能定义文件
+├── main.py                  # CLI 入口（多线程事件驱动）
+├── docs/                    # 📚 详细文档
+│   ├── 00-overview.md       # 架构总览
+│   ├── 01-config.md         # 配置模块
+│   ├── 02-agent-loop.md     # 主循环与子代理
+│   ├── 03-compression.md    # 四级上下文压缩管线
+│   ├── 04-tasks.md          # 任务管理系统
+│   ├── 05-memory.md         # 记忆系统
+│   ├── 06-cron.md           # Cron 定时调度
+│   ├── 07-hooks.md          # Hook 系统与权限检查
+│   ├── 08-background.md     # 后台任务管理
+│   ├── 09-protocol.md       # Agent 间通信协议
+│   ├── 10-mailbox.md        # 基于文件的消息总线
+│   ├── 11-teammates.md      # 团队协作系统
+│   ├── 12-worktree.md       # Git Worktree 隔离
+│   ├── 13-mcp.md            # MCP 外部工具接入
+│   ├── 14-skills.md         # Skill 技能系统
+│   ├── 15-prompts.md        # 提示词动态组装
+│   ├── 16-recovery.md       # 错误恢复与重试
+│   ├── 17-tools.md          # 工具定义与处理函数
+│   └── 18-terminal.md       # 终端安全输出
+├── agent/                   # 核心包（19 个模块）
+└── skills/                  # 技能定义
+    ├── agent-builder/
+    ├── code-review/
+    ├── mcp-builder/
+    └── pdf/
 ```
 
 ## 快速开始
